@@ -1,0 +1,2769 @@
+import datetime
+import json
+import os
+import uuid
+from typing import Any, Dict, List, Optional
+import truststore
+truststore.inject_into_ssl()
+import bcrypt
+import jwt
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
+from pydantic import BaseModel
+
+from analytics_engine import compute_class_analytics
+from database import UPLOAD_DIR, get_db, init_db
+from excel_engine import (
+    build_sample_multi_sheet_raqmana_excel,
+    build_sample_raqmana_excel,
+    export_raqmana_excel_in_place,
+    export_raqmana_workbook_in_place,
+    parse_raqmana_excel,
+    parse_raqmana_workbook,
+)
+from ocr_engine import scan_grade_sheet
+from grader_engine import (
+    evaluate_student_paper,
+    regrade_single_answer,
+    _extract_docx_text,
+    _extract_pdf_text,
+    detect_subject_from_text,
+    detect_level_and_year_from_text,
+    parse_rubric_structure,
+    get_history_geo_split,
+)
+from remarks_engine import compute_student_average, generate_remark, parse_grade_value
+from exam_builder_engine import generate_bem_exam, export_bem_exam_docx
+from active_learning_engine import generate_active_learning_strategies
+
+load_dotenv()
+
+JWT_SECRET = os.getenv("JWT_SECRET", "alamati-algeria-dev-secret-2026")
+JWT_ALGO = "HS256"
+
+app = FastAPI(title="منصة الفاتح — للدكتور محمد فتحة", version="2.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+USER_PUBLIC_COLS = (
+    "id, full_name, email, phone, school_name, wilaya, level, subject, "
+    "role, is_active, plan, scan_quota, scans_used, created_at"
+)
+
+
+def seed_default_admin():
+    with get_db() as conn:
+        exists = conn.execute(
+            "SELECT id FROM users WHERE email = ?", ("admin@alamati.dz",)
+        ).fetchone()
+        if not exists:
+            conn.execute(
+                """
+                INSERT INTO users (full_name, email, password_hash, phone, school_name, wilaya, level, subject, role, is_active, plan, scan_quota)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'admin', 1, 'school', 9999)
+                """,
+                (
+                    "المدير العام — علامتي",
+                    "admin@alamati.dz",
+                    bcrypt.hashpw(b"admin1234", bcrypt.gensalt()).decode("utf-8"),
+                    "0550000000",
+                    "إدارة منصة علامتي",
+                    "الجزائر",
+                    "middle",
+                    "إدارة عامة",
+                ),
+            )
+
+
+init_db()
+seed_default_admin()
+
+
+@app.on_event("startup")
+def on_startup():
+    init_db()
+    seed_default_admin()
+
+
+# ---------- Auth Helpers ----------
+def hash_password(pw: str) -> str:
+    return bcrypt.hashpw(pw.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+
+def verify_password(pw: str, hashed: str) -> bool:
+    return bcrypt.checkpw(pw.encode("utf-8"), hashed.encode("utf-8"))
+
+
+def create_token(user_id: int, email: str) -> str:
+    payload = {
+        "sub": str(user_id),
+        "email": email,
+        "exp": datetime.datetime.utcnow() + datetime.timedelta(days=30),
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGO)
+
+
+def get_current_user(authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="يرجى تسجيل الدخول أولاً")
+    token = authorization.split(" ", 1)[1].strip()
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGO])
+        user_id = int(payload["sub"])
+    except Exception:
+        raise HTTPException(status_code=401, detail="جلسة العمل منتهية، أعد تسجيل الدخول")
+
+    with get_db() as conn:
+        user = conn.execute(
+            f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+        if not user:
+            raise HTTPException(status_code=401, detail="المستخدم غير موجود")
+        if not user["is_active"]:
+            raise HTTPException(status_code=403, detail="تم إيقاف هذا الحساب من طرف إدارة المنصة")
+        return dict(user)
+
+
+def require_admin(user=Depends(get_current_user)) -> Dict[str, Any]:
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="هذه الصفحة مخصصة لمدير المنصة فقط")
+    return user
+
+
+# ---------- Schemas ----------
+class RegisterRequest(BaseModel):
+    full_name: str
+    email: str
+    password: str
+    phone: str = ""
+    school_name: str = ""
+    wilaya: str = "الجزائر"
+    level: str = "middle"
+    subject: str = ""
+
+
+class ProfileUpdateRequest(BaseModel):
+    full_name: str
+    phone: str = ""
+    school_name: str = ""
+    wilaya: str = "الجزائر"
+    level: str = "middle"
+    subject: str = ""
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class AdminCreateUserRequest(BaseModel):
+    full_name: str
+    email: str
+    password: str
+    phone: str = ""
+    school_name: str = ""
+    wilaya: str = "الجزائر"
+    level: str = "middle"
+    subject: str = ""
+    role: str = "teacher"
+    plan: str = "free"
+    scan_quota: int = 30
+
+
+class AdminUpdateUserRequest(BaseModel):
+    is_active: Optional[bool] = None
+    role: Optional[str] = None
+    plan: Optional[str] = None
+    scan_quota: Optional[int] = None
+    reset_scans: Optional[bool] = None
+
+
+class AnnouncementCreateRequest(BaseModel):
+    title: str
+    message: str
+
+
+class ContinuousAssessmentRequest(BaseModel):
+    behavior: float = 0.0          # السلوك (2)
+    attendance_score: float = 0.0  # الغيابات والتأخرات (2)
+    tools: float = 0.0             # إحضار أدوات التعلم (2)
+    notebook: float = 0.0          # تنظيم الكراريس (1)
+    participation: float = 0.0     # المشاركة (2)
+    effectiveness: float = 0.0     # الفعالية: مناقشة، تحليل، نقد (3)
+    written_work: float = 0.0      # الإنجاز ونوعية الأثر الكتابي (2)
+    homework: float = 0.0          # إنجاز المهام المسندة (3)
+    teamwork: float = 0.0          # العمل ضمن فريق (2)
+    initiative: float = 0.0        # المبادرة والمساهمة في الحياة المدرسية (1)
+
+
+class AttendanceEntry(BaseModel):
+    student_id: int
+    status: str  # present | absent | late | excused
+    note: str = ""
+
+
+class AttendanceSaveRequest(BaseModel):
+    record_date: str
+    entries: List[AttendanceEntry]
+
+
+class RegradeItemRequest(BaseModel):
+    question: str
+    corrected_student_text: str
+    model_expected: str = ""
+    max_points: float
+    subject_name: str = ""
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class StudentGradeUpdate(BaseModel):
+    student_id: int
+    eval_grade: Optional[str] = None
+    test1_grade: Optional[str] = None
+    test2_grade: Optional[str] = None
+    exam_grade: Optional[str] = None
+    remark: Optional[str] = None
+
+
+class BulkGradesRequest(BaseModel):
+    updates: List[StudentGradeUpdate]
+
+
+class AddStudentRequest(BaseModel):
+    student_code: str = ""
+    last_name: str
+    first_name: str
+    birth_date: str = ""
+
+
+class ClassSettingsRequest(BaseModel):
+    has_test2: bool
+
+
+class BulkColumnActionRequest(BaseModel):
+    action: str  # "fill_empty" | "fill_all" | "adjust"
+    column: str  # "eval_grade" | "test1_grade" | "test2_grade" | "exam_grade"
+    value: float
+
+
+# ---------- Health ----------
+@app.get("/api/health")
+def health():
+    return {
+        "status": "ok",
+        "service": "Alamati Algeria API",
+        "ai_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+    }
+
+
+# ---------- Auth Routes ----------
+@app.post("/api/auth/register")
+def register(req: RegisterRequest):
+    email = req.email.strip().lower()
+    if len(req.password) < 6:
+        raise HTTPException(status_code=400, detail="كلمة المرور يجب أن تتكون من 6 أحرف على الأقل")
+    with get_db() as conn:
+        exists = conn.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
+        if exists:
+            raise HTTPException(status_code=400, detail="البريد الإلكتروني مسجل مسبقاً")
+        cur = conn.execute(
+            """
+            INSERT INTO users (full_name, email, password_hash, phone, school_name, wilaya, level, subject, role, is_active, plan, scan_quota)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'teacher', 1, 'free', 3)
+            """,
+            (
+                req.full_name.strip(),
+                email,
+                hash_password(req.password),
+                req.phone.strip(),
+                req.school_name.strip(),
+                req.wilaya,
+                req.level,
+                req.subject.strip(),
+            ),
+        )
+        user_id = cur.lastrowid
+        user = dict(
+            conn.execute(
+                f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+        )
+    return {"token": create_token(user_id, email), "user": user}
+
+
+@app.post("/api/auth/login")
+def login(req: LoginRequest):
+    email = req.email.strip().lower()
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        if not row or not verify_password(req.password, row["password_hash"]):
+            raise HTTPException(status_code=401, detail="البريد الإلكتروني أو كلمة المرور غير صحيحة")
+        if not row["is_active"]:
+            raise HTTPException(status_code=403, detail="تم إيقاف هذا الحساب. يرجى التواصل مع الإدارة.")
+        user = dict(
+            conn.execute(
+                f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?", (row["id"],)
+            ).fetchone()
+        )
+    return {"token": create_token(user["id"], user["email"]), "user": user}
+
+
+@app.post("/api/auth/admin-demo")
+def admin_demo_login():
+    """One-click demo Admin login for testing the Admin Dashboard."""
+    seed_default_admin()
+    with get_db() as conn:
+        user = dict(
+            conn.execute(
+                f"SELECT {USER_PUBLIC_COLS} FROM users WHERE email = ?",
+                ("admin@alamati.dz",),
+            ).fetchone()
+        )
+    return {"token": create_token(user["id"], user["email"]), "user": user}
+
+
+@app.post("/api/auth/demo")
+def demo_login():
+    """One-click demo Algerian teacher account with a pre-loaded sample class."""
+    email = "prof.demo@alamati.dz"
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        if row and row["full_name"] == "أ. كريم بن يوسف":
+            conn.execute(
+                "UPDATE users SET full_name = ?, wilaya = ? WHERE id = ?",
+                ("الأستاذ محمد فتحة", "عين الدفلى", row["id"]),
+            )
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (row["id"],)).fetchone()
+        if not row:
+            cur = conn.execute(
+                """
+                INSERT INTO users (full_name, email, password_hash, school_name, wilaya, level)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                ("الأستاذ محمد فتحة", email, hash_password("demo1234"), "متوسطة الأمير عبد القادر", "عين الدفلى", "middle"),
+            )
+            user_id = cur.lastrowid
+            # Create an initial sample Raqmana class
+            sample_bytes = build_sample_raqmana_excel(level="middle")
+            stored_path = os.path.join(UPLOAD_DIR, f"demo_{uuid.uuid4().hex}.xlsx")
+            with open(stored_path, "wb") as f:
+                f.write(sample_bytes)
+            parsed = parse_raqmana_excel(stored_path, level="middle", max_grade=20.0)
+            c_cur = conn.execute(
+                """
+                INSERT INTO classes (user_id, name, subject, level, max_grade, term, academic_year, original_filename, stored_excel_path, excel_mapping_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    "4 متوسط - فوج 1",
+                    "الرياضيات",
+                    "middle",
+                    20.0,
+                    "الفصل الأول",
+                    "2026/2027",
+                    "raqmana_4AM1_math.xlsx",
+                    stored_path,
+                    json.dumps(parsed["mapping"], ensure_ascii=False),
+                ),
+            )
+            class_id = c_cur.lastrowid
+            for st in parsed["students"]:
+                conn.execute(
+                    """
+                    INSERT INTO students (class_id, row_index, student_code, last_name, first_name, birth_date, eval_grade, test1_grade, test2_grade, exam_grade, average, remark)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        class_id,
+                        st["row_index"],
+                        st["student_code"],
+                        st["last_name"],
+                        st["first_name"],
+                        st["birth_date"],
+                        st["eval_grade"],
+                        st["test1_grade"],
+                        st["test2_grade"],
+                        st["exam_grade"],
+                        st["average"],
+                        st["remark"],
+                    ),
+                )
+        else:
+            user_id = row["id"]
+
+        user = dict(
+            conn.execute(
+                f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+        )
+    return {"token": create_token(user_id, email), "user": user}
+
+
+@app.get("/api/auth/me")
+def me(user=Depends(get_current_user)):
+    return {"user": user}
+
+
+@app.put("/api/auth/profile")
+def update_profile(req: ProfileUpdateRequest, user=Depends(get_current_user)):
+    with get_db() as conn:
+        conn.execute(
+            """
+            UPDATE users
+            SET full_name = ?, phone = ?, school_name = ?, wilaya = ?, level = ?, subject = ?
+            WHERE id = ?
+            """,
+            (
+                req.full_name.strip(),
+                req.phone.strip(),
+                req.school_name.strip(),
+                req.wilaya,
+                req.level,
+                req.subject.strip(),
+                user["id"],
+            ),
+        )
+        updated = dict(
+            conn.execute(
+                f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?", (user["id"],)
+            ).fetchone()
+        )
+    return {"user": updated}
+
+
+@app.put("/api/auth/password")
+def change_password(req: PasswordChangeRequest, user=Depends(get_current_user)):
+    if len(req.new_password) < 6:
+        raise HTTPException(status_code=400, detail="كلمة المرور الجديدة يجب أن تكون 6 أحرف على الأقل")
+    with get_db() as conn:
+        row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user["id"],)).fetchone()
+        if not row or not verify_password(req.current_password, row["password_hash"]):
+            raise HTTPException(status_code=400, detail="كلمة المرور الحالية غير صحيحة")
+        conn.execute(
+            "UPDATE users SET password_hash = ? WHERE id = ?",
+            (hash_password(req.new_password), user["id"]),
+        )
+    return {"updated": True}
+
+
+@app.get("/api/announcements/active")
+def get_active_announcements(user=Depends(get_current_user)):
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM announcements WHERE is_active = 1 ORDER BY created_at DESC LIMIT 3"
+        ).fetchall()
+    return {"announcements": [dict(r) for r in rows]}
+
+
+# ---------- Admin Dashboard APIs ----------
+@app.get("/api/admin/overview")
+def admin_overview(admin=Depends(require_admin)):
+    with get_db() as conn:
+        total_users = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
+        active_users = conn.execute("SELECT COUNT(*) AS c FROM users WHERE is_active = 1").fetchone()["c"]
+        pro_users = conn.execute("SELECT COUNT(*) AS c FROM users WHERE plan != 'free'").fetchone()["c"]
+        total_classes = conn.execute("SELECT COUNT(*) AS c FROM classes").fetchone()["c"]
+        total_students = conn.execute("SELECT COUNT(*) AS c FROM students").fetchone()["c"]
+        total_scans = conn.execute("SELECT COUNT(*) AS c FROM scan_logs").fetchone()["c"]
+        recent_scans = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT sl.*, c.name AS class_name, u.full_name AS teacher_name
+                FROM scan_logs sl
+                JOIN classes c ON c.id = sl.class_id
+                JOIN users u ON u.id = c.user_id
+                ORDER BY sl.created_at DESC
+                LIMIT 15
+                """
+            ).fetchall()
+        ]
+        announcements = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM announcements ORDER BY created_at DESC").fetchall()
+        ]
+    return {
+        "stats": {
+            "total_users": total_users,
+            "active_users": active_users,
+            "pro_users": pro_users,
+            "total_classes": total_classes,
+            "total_students": total_students,
+            "total_scans": total_scans,
+        },
+        "recent_scans": recent_scans,
+        "announcements": announcements,
+    }
+
+
+@app.get("/api/admin/users")
+def admin_list_users(admin=Depends(require_admin)):
+    with get_db() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT {USER_PUBLIC_COLS},
+                   (SELECT COUNT(*) FROM classes c WHERE c.user_id = users.id) AS class_count,
+                   (SELECT COUNT(*) FROM students s JOIN classes c ON c.id = s.class_id WHERE c.user_id = users.id) AS student_count
+            FROM users
+            ORDER BY created_at DESC
+            """
+        ).fetchall()
+    return {"users": [dict(r) for r in rows]}
+
+
+@app.post("/api/admin/users")
+def admin_create_user(req: AdminCreateUserRequest, admin=Depends(require_admin)):
+    email = req.email.strip().lower()
+    if req.role not in ("teacher", "admin"):
+        raise HTTPException(status_code=400, detail="الدور غير صالح")
+    if req.plan not in ("free", "pro", "school"):
+        raise HTTPException(status_code=400, detail="الباقة غير صالحة")
+    with get_db() as conn:
+        if conn.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone():
+            raise HTTPException(status_code=400, detail="البريد الإلكتروني مسجل مسبقاً")
+        cur = conn.execute(
+            """
+            INSERT INTO users (full_name, email, password_hash, phone, school_name, wilaya, level, subject, role, is_active, plan, scan_quota)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                req.full_name.strip(),
+                email,
+                hash_password(req.password),
+                req.phone.strip(),
+                req.school_name.strip(),
+                req.wilaya,
+                req.level,
+                req.subject.strip(),
+                req.role,
+                req.plan,
+                req.scan_quota,
+            ),
+        )
+        new_user = dict(
+            conn.execute(
+                f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?", (cur.lastrowid,)
+            ).fetchone()
+        )
+    return {"user": new_user}
+
+
+@app.patch("/api/admin/users/{target_id}")
+def admin_update_user(
+    target_id: int, req: AdminUpdateUserRequest, admin=Depends(require_admin)
+):
+    with get_db() as conn:
+        target = conn.execute("SELECT * FROM users WHERE id = ?", (target_id,)).fetchone()
+        if not target:
+            raise HTTPException(status_code=404, detail="العضو غير موجود")
+        if target_id == admin["id"] and req.is_active is False:
+            raise HTTPException(status_code=400, detail="لا يمكنك إيقاف حسابك الشخصي كمدير")
+
+        is_active = (1 if req.is_active else 0) if req.is_active is not None else target["is_active"]
+        role = req.role if req.role in ("teacher", "admin") else target["role"]
+        plan = req.plan if req.plan in ("free", "pro", "school") else target["plan"]
+        scan_quota = req.scan_quota if req.scan_quota is not None else target["scan_quota"]
+        scans_used = 0 if req.reset_scans else target["scans_used"]
+
+        conn.execute(
+            """
+            UPDATE users
+            SET is_active = ?, role = ?, plan = ?, scan_quota = ?, scans_used = ?
+            WHERE id = ?
+            """,
+            (is_active, role, plan, scan_quota, scans_used, target_id),
+        )
+        updated = dict(
+            conn.execute(
+                f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?", (target_id,)
+            ).fetchone()
+        )
+    return {"user": updated}
+
+
+@app.delete("/api/admin/users/{target_id}")
+def admin_delete_user(target_id: int, admin=Depends(require_admin)):
+    if target_id == admin["id"]:
+        raise HTTPException(status_code=400, detail="لا يمكنك حذف حسابك الشخصي")
+    with get_db() as conn:
+        target = conn.execute("SELECT id FROM users WHERE id = ?", (target_id,)).fetchone()
+        if not target:
+            raise HTTPException(status_code=404, detail="العضو غير موجود")
+        conn.execute("DELETE FROM users WHERE id = ?", (target_id,))
+    return {"deleted": True}
+
+
+@app.post("/api/admin/announcements")
+def admin_create_announcement(req: AnnouncementCreateRequest, admin=Depends(require_admin)):
+    with get_db() as conn:
+        cur = conn.execute(
+            "INSERT INTO announcements (title, message, is_active) VALUES (?, ?, 1)",
+            (req.title.strip(), req.message.strip()),
+        )
+        ann = dict(
+            conn.execute("SELECT * FROM announcements WHERE id = ?", (cur.lastrowid,)).fetchone()
+        )
+    return {"announcement": ann}
+
+
+@app.delete("/api/admin/announcements/{ann_id}")
+def admin_delete_announcement(ann_id: int, admin=Depends(require_admin)):
+    with get_db() as conn:
+        conn.execute("DELETE FROM announcements WHERE id = ?", (ann_id,))
+    return {"deleted": True}
+
+
+# ---------- Sample Excel Download ----------
+@app.get("/api/samples/raqmana")
+def download_sample_excel(level: str = "middle"):
+    if level not in ("primary", "middle", "high"):
+        level = "middle"
+    data = build_sample_raqmana_excel(level=level)
+    filename = f"raqmana_sample_{level}.xlsx"
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# ---------- Classes & Excel Import ----------
+@app.get("/api/classes")
+def list_classes(user=Depends(get_current_user)):
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT c.*,
+                   (SELECT COUNT(*) FROM students s WHERE s.class_id = c.id) AS student_count,
+                   (SELECT COUNT(*) FROM students s WHERE s.class_id = c.id AND s.average IS NOT NULL) AS graded_count,
+                   (SELECT ROUND(AVG(s.average), 2) FROM students s WHERE s.class_id = c.id AND s.average IS NOT NULL) AS class_average,
+                   (SELECT COUNT(*) FROM scan_logs sl WHERE sl.class_id = c.id) AS scan_count
+            FROM classes c
+            WHERE c.user_id = ?
+            ORDER BY c.created_at DESC
+            """,
+            (user["id"],),
+        ).fetchall()
+    return {"classes": [dict(r) for r in rows]}
+
+
+@app.post("/api/classes/import")
+async def import_class_excel(
+    file: UploadFile = File(...),
+    name: str = Form(""),
+    subject: str = Form(""),
+    level: str = Form("middle"),
+    term: str = Form("الفصل الأول"),
+    has_test2: str = Form("auto"),
+    user=Depends(get_current_user),
+):
+    if not file.filename or not file.filename.lower().endswith(".xlsx"):
+        raise HTTPException(status_code=400, detail="يرجى رفع ملف Excel بصيغة .xlsx")
+
+    max_grade = 10.0 if level == "primary" else 20.0
+    workbook_id = uuid.uuid4().hex
+    stored_path = os.path.join(UPLOAD_DIR, f"{workbook_id}.xlsx")
+    content = await file.read()
+    with open(stored_path, "wb") as f:
+        f.write(content)
+
+    try:
+        parsed_sheets = parse_raqmana_workbook(stored_path, level=level, max_grade=max_grade)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"تعذر قراءة ملف الإكسل: {str(e)}")
+
+    if not parsed_sheets:
+        raise HTTPException(
+            status_code=400,
+            detail="لم يتم العثور على أي ورقة تحتوي على قائمة تلاميذ في الملف. تأكد من وجود أعمدة اللقب والاسم.",
+        )
+
+    is_multi = len(parsed_sheets) > 1
+    imported_classes: List[Dict[str, Any]] = []
+
+    with get_db() as conn:
+        for sheet in parsed_sheets:
+            sheet_title = sheet["sheet_name"]
+            if is_multi:
+                final_name = sheet["detected_class"] or sheet_title
+                final_subject = sheet["detected_subject"] or subject.strip() or sheet_title
+            else:
+                final_name = name.strip() or sheet["detected_class"] or os.path.splitext(file.filename)[0]
+                final_subject = subject.strip() or sheet["detected_subject"] or "مادة دراسية"
+
+            if level == "primary":
+                use_test2 = 0
+            elif has_test2.lower() in ("true", "1", "yes"):
+                use_test2 = 1
+            elif has_test2.lower() in ("false", "0", "no"):
+                use_test2 = 0
+            else:
+                use_test2 = 1 if sheet.get("has_test2") else 0
+
+            cur = conn.execute(
+                """
+                INSERT INTO classes (user_id, name, subject, level, max_grade, has_test2, term, original_filename, stored_excel_path, workbook_id, sheet_name, excel_mapping_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user["id"],
+                    final_name,
+                    final_subject,
+                    level,
+                    max_grade,
+                    use_test2,
+                    term,
+                    file.filename,
+                    stored_path,
+                    workbook_id,
+                    sheet_title,
+                    json.dumps(sheet["mapping"], ensure_ascii=False),
+                ),
+            )
+            class_id = cur.lastrowid
+            for st in sheet["students"]:
+                conn.execute(
+                    """
+                    INSERT INTO students (class_id, row_index, student_code, last_name, first_name, birth_date, eval_grade, test1_grade, test2_grade, exam_grade, average, remark)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        class_id,
+                        st["row_index"],
+                        st["student_code"],
+                        st["last_name"],
+                        st["first_name"],
+                        st["birth_date"],
+                        st["eval_grade"],
+                        st["test1_grade"],
+                        st["test2_grade"],
+                        st["exam_grade"],
+                        st["average"],
+                        st["remark"],
+                    ),
+                )
+            imported_classes.append({
+                "class_id": class_id,
+                "name": final_name,
+                "subject": final_subject,
+                "sheet_name": sheet_title,
+                "student_count": len(sheet["students"]),
+            })
+
+    return {
+        "workbook_id": workbook_id,
+        "imported_count": len(imported_classes),
+        "class_id": imported_classes[0]["class_id"],
+        "name": imported_classes[0]["name"],
+        "subject": imported_classes[0]["subject"],
+        "student_count": sum(c["student_count"] for c in imported_classes),
+        "classes": imported_classes,
+    }
+
+
+@app.post("/api/classes/create-sample")
+def create_sample_class(
+    level: str = Form("middle"),
+    user=Depends(get_current_user),
+):
+    if level not in ("primary", "middle", "high"):
+        level = "middle"
+    max_grade = 10.0 if level == "primary" else 20.0
+    sample_bytes = build_sample_raqmana_excel(level=level)
+    stored_path = os.path.join(UPLOAD_DIR, f"sample_{uuid.uuid4().hex}.xlsx")
+    with open(stored_path, "wb") as f:
+        f.write(sample_bytes)
+
+    parsed = parse_raqmana_excel(stored_path, level=level, max_grade=max_grade)
+    labels = {
+        "primary": ("السنة الخامسة ابتدائي - فوج 1", "اللغة العربية"),
+        "middle": ("4 متوسط - فوج 1", "الرياضيات"),
+        "high": ("3 علوم تجريبية - فوج 2", "العلوم الفيزيائية"),
+    }
+    cname, subj = labels[level]
+
+    with get_db() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO classes (user_id, name, subject, level, max_grade, term, original_filename, stored_excel_path, excel_mapping_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user["id"],
+                cname,
+                subj,
+                level,
+                max_grade,
+                "الفصل الأول",
+                f"raqmana_{level}.xlsx",
+                stored_path,
+                json.dumps(parsed["mapping"], ensure_ascii=False),
+            ),
+        )
+        class_id = cur.lastrowid
+        for st in parsed["students"]:
+            conn.execute(
+                """
+                INSERT INTO students (class_id, row_index, student_code, last_name, first_name, birth_date, eval_grade, test1_grade, test2_grade, exam_grade, average, remark)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    class_id,
+                    st["row_index"],
+                    st["student_code"],
+                    st["last_name"],
+                    st["first_name"],
+                    st["birth_date"],
+                    st["eval_grade"],
+                    st["test1_grade"],
+                    st["test2_grade"],
+                    st["exam_grade"],
+                    st["average"],
+                    st["remark"],
+                ),
+            )
+    return {"class_id": class_id, "name": cname, "subject": subj}
+
+
+@app.get("/api/classes/{class_id}")
+def get_class_detail(class_id: int, user=Depends(get_current_user)):
+    with get_db() as conn:
+        cls = conn.execute(
+            "SELECT * FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])
+        ).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+        students = conn.execute(
+            "SELECT * FROM students WHERE class_id = ? ORDER BY row_index ASC", (class_id,)
+        ).fetchall()
+    student_list = [dict(s) for s in students]
+    analytics = compute_class_analytics(student_list, max_grade=cls["max_grade"])
+    return {"class": dict(cls), "students": student_list, "analytics": analytics}
+
+
+@app.delete("/api/classes/{class_id}")
+def delete_class(class_id: int, user=Depends(get_current_user)):
+    with get_db() as conn:
+        cls = conn.execute(
+            "SELECT stored_excel_path FROM classes WHERE id = ? AND user_id = ?",
+            (class_id, user["id"]),
+        ).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+        stored_path = cls["stored_excel_path"]
+        conn.execute("DELETE FROM classes WHERE id = ?", (class_id,))
+        if stored_path and os.path.exists(stored_path):
+            still_used = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM classes WHERE stored_excel_path = ?",
+                (stored_path,),
+            ).fetchone()["cnt"]
+            if still_used == 0:
+                try:
+                    os.remove(stored_path)
+                except OSError:
+                    pass
+    return {"deleted": True}
+
+
+# ---------- Multi-Sheet Workbooks Management ----------
+@app.get("/api/workbooks")
+def list_workbooks(user=Depends(get_current_user)):
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT c.*,
+                   (SELECT COUNT(*) FROM students s WHERE s.class_id = c.id) AS student_count,
+                   (SELECT COUNT(*) FROM students s WHERE s.class_id = c.id AND s.average IS NOT NULL) AS graded_count,
+                   (SELECT ROUND(AVG(s.average), 2) FROM students s WHERE s.class_id = c.id AND s.average IS NOT NULL) AS class_average,
+                   (SELECT COUNT(*) FROM scan_logs sl WHERE sl.class_id = c.id) AS scan_count
+            FROM classes c
+            WHERE c.user_id = ?
+            ORDER BY c.created_at DESC, c.id ASC
+            """,
+            (user["id"],),
+        ).fetchall()
+
+    grouped: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        d = dict(r)
+        wb_key = d["workbook_id"] or f"single_{d['id']}"
+        if wb_key not in grouped:
+            grouped[wb_key] = {
+                "workbook_id": wb_key,
+                "original_filename": d["original_filename"] or f"{d['name']}.xlsx",
+                "level": d["level"],
+                "term": d["term"],
+                "academic_year": d["academic_year"],
+                "created_at": d["created_at"],
+                "sheet_count": 0,
+                "total_students": 0,
+                "total_graded": 0,
+                "sheets": [],
+            }
+        g = grouped[wb_key]
+        g["sheet_count"] += 1
+        g["total_students"] += d["student_count"]
+        g["total_graded"] += d["graded_count"]
+        g["sheets"].append(d)
+
+    return {"workbooks": list(grouped.values())}
+
+
+@app.post("/api/workbooks/create-sample")
+def create_sample_workbook(
+    level: str = Form("middle"),
+    user=Depends(get_current_user),
+):
+    if level not in ("primary", "middle", "high"):
+        level = "middle"
+    max_grade = 10.0 if level == "primary" else 20.0
+    workbook_id = uuid.uuid4().hex
+    stored_path = os.path.join(UPLOAD_DIR, f"{workbook_id}.xlsx")
+    wb_bytes = build_sample_multi_sheet_raqmana_excel(level=level)
+    with open(stored_path, "wb") as f:
+        f.write(wb_bytes)
+
+    parsed_sheets = parse_raqmana_workbook(stored_path, level=level, max_grade=max_grade)
+    filename = f"raqmana_multi_{level}.xlsx"
+    imported = []
+
+    with get_db() as conn:
+        for sheet in parsed_sheets:
+            cur = conn.execute(
+                """
+                INSERT INTO classes (user_id, name, subject, level, max_grade, has_test2, term, original_filename, stored_excel_path, workbook_id, sheet_name, excel_mapping_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user["id"],
+                    sheet["detected_class"] or sheet["sheet_name"],
+                    sheet["detected_subject"] or sheet["sheet_name"],
+                    level,
+                    max_grade,
+                    1 if sheet.get("has_test2") else 0,
+                    "الفصل الأول",
+                    filename,
+                    stored_path,
+                    workbook_id,
+                    sheet["sheet_name"],
+                    json.dumps(sheet["mapping"], ensure_ascii=False),
+                ),
+            )
+            class_id = cur.lastrowid
+            for st in sheet["students"]:
+                conn.execute(
+                    """
+                    INSERT INTO students (class_id, row_index, student_code, last_name, first_name, birth_date, eval_grade, test1_grade, test2_grade, exam_grade, average, remark)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        class_id,
+                        st["row_index"],
+                        st["student_code"],
+                        st["last_name"],
+                        st["first_name"],
+                        st["birth_date"],
+                        st["eval_grade"],
+                        st["test1_grade"],
+                        st["test2_grade"],
+                        st["exam_grade"],
+                        st["average"],
+                        st["remark"],
+                    ),
+                )
+            imported.append({"class_id": class_id, "sheet_name": sheet["sheet_name"]})
+
+    return {"workbook_id": workbook_id, "imported_count": len(imported), "sheets": imported}
+
+
+@app.get("/api/workbooks/{workbook_id}/export-excel")
+def export_workbook_excel(workbook_id: str, user=Depends(get_current_user)):
+    with get_db() as conn:
+        if workbook_id.startswith("single_"):
+            cid = int(workbook_id.split("_", 1)[1])
+            classes = conn.execute(
+                "SELECT * FROM classes WHERE id = ? AND user_id = ?", (cid, user["id"])
+            ).fetchall()
+        else:
+            classes = conn.execute(
+                "SELECT * FROM classes WHERE workbook_id = ? AND user_id = ? ORDER BY id ASC",
+                (workbook_id, user["id"]),
+            ).fetchall()
+
+        if not classes:
+            raise HTTPException(status_code=404, detail="ملف الإكسل غير موجود")
+
+        sheets_payload = []
+        original_path = classes[0]["stored_excel_path"]
+        out_name = classes[0]["original_filename"] or "raqmana_full.xlsx"
+
+        for cls in classes:
+            sts = [
+                dict(s)
+                for s in conn.execute(
+                    "SELECT * FROM students WHERE class_id = ? ORDER BY row_index ASC",
+                    (cls["id"],),
+                ).fetchall()
+            ]
+            sheets_payload.append({
+                "sheet_name": cls["sheet_name"],
+                "max_grade": cls["max_grade"],
+                "has_test2": cls["has_test2"],
+                "level": cls["level"],
+                "name": cls["name"],
+                "subject": cls["subject"],
+                "mapping": json.loads(cls["excel_mapping_json"] or "{}"),
+                "students": sts,
+            })
+
+    excel_bytes = export_raqmana_workbook_in_place(original_path, sheets_payload)
+    if not out_name.endswith(".xlsx"):
+        out_name += ".xlsx"
+    return Response(
+        content=excel_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="filled_full_{out_name}"'},
+    )
+
+
+@app.delete("/api/workbooks/{workbook_id}")
+def delete_workbook(workbook_id: str, user=Depends(get_current_user)):
+    with get_db() as conn:
+        if workbook_id.startswith("single_"):
+            cid = int(workbook_id.split("_", 1)[1])
+            rows = conn.execute(
+                "SELECT id, stored_excel_path FROM classes WHERE id = ? AND user_id = ?",
+                (cid, user["id"]),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, stored_excel_path FROM classes WHERE workbook_id = ? AND user_id = ?",
+                (workbook_id, user["id"]),
+            ).fetchall()
+        if not rows:
+            raise HTTPException(status_code=404, detail="ملف الإكسل غير موجود")
+        paths = {r["stored_excel_path"] for r in rows if r["stored_excel_path"]}
+        for r in rows:
+            conn.execute("DELETE FROM classes WHERE id = ?", (r["id"],))
+        for p in paths:
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+    return {"deleted": True, "deleted_sheets": len(rows)}
+
+
+# ---------- Students & Grades ----------
+@app.put("/api/classes/{class_id}/grades")
+def update_grades(class_id: int, req: BulkGradesRequest, user=Depends(get_current_user)):
+    with get_db() as conn:
+        cls = conn.execute(
+            "SELECT * FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])
+        ).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+
+        level = cls["level"]
+        max_grade = cls["max_grade"]
+        has_test2 = bool(cls["has_test2"]) and level != "primary"
+
+        for upd in req.updates:
+            st = conn.execute(
+                "SELECT * FROM students WHERE id = ? AND class_id = ?",
+                (upd.student_id, class_id),
+            ).fetchone()
+            if not st:
+                continue
+
+            ev = parse_grade_value(upd.eval_grade, max_grade)[1] if upd.eval_grade is not None else st["eval_grade"]
+            t1 = parse_grade_value(upd.test1_grade, max_grade)[1] if upd.test1_grade is not None else st["test1_grade"]
+            t2 = parse_grade_value(upd.test2_grade, max_grade)[1] if upd.test2_grade is not None else st["test2_grade"]
+            ex = parse_grade_value(upd.exam_grade, max_grade)[1] if upd.exam_grade is not None else st["exam_grade"]
+            rm = upd.remark if upd.remark is not None else st["remark"]
+
+            avg = compute_student_average(
+                ev, t1, t2, ex, level=level, max_grade=max_grade, has_test2=has_test2
+            )
+            conn.execute(
+                """
+                UPDATE students
+                SET eval_grade = ?, test1_grade = ?, test2_grade = ?, exam_grade = ?, average = ?, remark = ?
+                WHERE id = ?
+                """,
+                (ev, t1, t2, ex, avg, rm, st["id"]),
+            )
+
+        students = [
+            dict(s)
+            for s in conn.execute(
+                "SELECT * FROM students WHERE class_id = ? ORDER BY row_index ASC", (class_id,)
+            ).fetchall()
+        ]
+    return {
+        "students": students,
+        "analytics": compute_class_analytics(students, max_grade=max_grade),
+    }
+
+
+@app.patch("/api/classes/{class_id}/settings")
+def update_class_settings(
+    class_id: int, req: ClassSettingsRequest, user=Depends(get_current_user)
+):
+    with get_db() as conn:
+        cls = conn.execute(
+            "SELECT * FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])
+        ).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+
+        level = cls["level"]
+        max_grade = cls["max_grade"]
+        has_test2 = bool(req.has_test2) and level != "primary"
+        conn.execute(
+            "UPDATE classes SET has_test2 = ? WHERE id = ?",
+            (1 if has_test2 else 0, class_id),
+        )
+
+        # Recalculate every student's average with the new setting
+        students_rows = conn.execute(
+            "SELECT * FROM students WHERE class_id = ? ORDER BY row_index ASC", (class_id,)
+        ).fetchall()
+        for st in students_rows:
+            avg = compute_student_average(
+                st["eval_grade"],
+                st["test1_grade"],
+                st["test2_grade"],
+                st["exam_grade"],
+                level=level,
+                max_grade=max_grade,
+                has_test2=has_test2,
+            )
+            conn.execute("UPDATE students SET average = ? WHERE id = ?", (avg, st["id"]))
+
+        updated_cls = dict(
+            conn.execute("SELECT * FROM classes WHERE id = ?", (class_id,)).fetchone()
+        )
+        updated_students = [
+            dict(s)
+            for s in conn.execute(
+                "SELECT * FROM students WHERE class_id = ? ORDER BY row_index ASC", (class_id,)
+            ).fetchall()
+        ]
+    return {
+        "class": updated_cls,
+        "students": updated_students,
+        "analytics": compute_class_analytics(updated_students, max_grade=max_grade),
+    }
+
+
+@app.post("/api/classes/{class_id}/students")
+def add_student(class_id: int, req: AddStudentRequest, user=Depends(get_current_user)):
+    with get_db() as conn:
+        cls = conn.execute(
+            "SELECT * FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])
+        ).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+        max_row = conn.execute(
+            "SELECT COALESCE(MAX(row_index), 4) AS m FROM students WHERE class_id = ?",
+            (class_id,),
+        ).fetchone()["m"]
+        conn.execute(
+            """
+            INSERT INTO students (class_id, row_index, student_code, last_name, first_name, birth_date)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                class_id,
+                max_row + 1,
+                req.student_code.strip(),
+                req.last_name.strip(),
+                req.first_name.strip(),
+                req.birth_date.strip(),
+            ),
+        )
+        students = [
+            dict(s)
+            for s in conn.execute(
+                "SELECT * FROM students WHERE class_id = ? ORDER BY row_index ASC", (class_id,)
+            ).fetchall()
+        ]
+    return {
+        "students": students,
+        "analytics": compute_class_analytics(students, max_grade=cls["max_grade"]),
+    }
+
+
+@app.post("/api/classes/{class_id}/bulk-action")
+def bulk_column_action(
+    class_id: int, req: BulkColumnActionRequest, user=Depends(get_current_user)
+):
+    if req.column not in ("eval_grade", "test1_grade", "test2_grade", "exam_grade"):
+        raise HTTPException(status_code=400, detail="عمود النقاط غير صالح")
+    if req.action not in ("fill_empty", "fill_all", "adjust"):
+        raise HTTPException(status_code=400, detail="العملية غير صالحة")
+
+    with get_db() as conn:
+        cls = conn.execute(
+            "SELECT * FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])
+        ).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+
+        level = cls["level"]
+        max_grade = cls["max_grade"]
+        has_test2 = bool(cls["has_test2"]) and level != "primary"
+        rows = conn.execute(
+            "SELECT * FROM students WHERE class_id = ? ORDER BY row_index ASC", (class_id,)
+        ).fetchall()
+
+        for st in rows:
+            ev = st["eval_grade"]
+            t1 = st["test1_grade"]
+            t2 = st["test2_grade"]
+            ex = st["exam_grade"]
+            current_val = st[req.column] or ""
+
+            if req.action == "fill_all":
+                _, new_val = parse_grade_value(str(req.value), max_grade)
+            elif req.action == "fill_empty":
+                if current_val.strip():
+                    new_val = current_val
+                else:
+                    _, new_val = parse_grade_value(str(req.value), max_grade)
+            else:  # adjust
+                num, _ = parse_grade_value(current_val, max_grade)
+                if num is None:
+                    new_val = current_val
+                else:
+                    adjusted = max(0.0, min(max_grade, num + req.value))
+                    new_val = f"{adjusted:.2f}".rstrip("0").rstrip(".")
+
+            vals = {"eval_grade": ev, "test1_grade": t1, "test2_grade": t2, "exam_grade": ex}
+            vals[req.column] = new_val
+            avg = compute_student_average(
+                vals["eval_grade"],
+                vals["test1_grade"],
+                vals["test2_grade"],
+                vals["exam_grade"],
+                level=level,
+                max_grade=max_grade,
+                has_test2=has_test2,
+            )
+            conn.execute(
+                f"UPDATE students SET {req.column} = ?, average = ? WHERE id = ?",
+                (new_val, avg, st["id"]),
+            )
+
+        updated = [
+            dict(s)
+            for s in conn.execute(
+                "SELECT * FROM students WHERE class_id = ? ORDER BY row_index ASC", (class_id,)
+            ).fetchall()
+        ]
+    return {
+        "students": updated,
+        "analytics": compute_class_analytics(updated, max_grade=max_grade),
+    }
+
+
+@app.post("/api/classes/{class_id}/auto-remarks")
+def apply_auto_remarks(class_id: int, user=Depends(get_current_user)):
+    with get_db() as conn:
+        cls = conn.execute(
+            "SELECT * FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])
+        ).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+        students = conn.execute(
+            "SELECT * FROM students WHERE class_id = ?", (class_id,)
+        ).fetchall()
+        for st in students:
+            rem = generate_remark(st["average"], max_grade=cls["max_grade"])
+            conn.execute("UPDATE students SET remark = ? WHERE id = ?", (rem, st["id"]))
+
+        updated = [
+            dict(s)
+            for s in conn.execute(
+                "SELECT * FROM students WHERE class_id = ? ORDER BY row_index ASC", (class_id,)
+            ).fetchall()
+        ]
+    return {"students": updated}
+
+
+# ---------- AI Camera OCR Scan ----------
+@app.post("/api/classes/{class_id}/scan")
+async def scan_sheet(
+    class_id: int,
+    image: UploadFile = File(...),
+    target_column: str = Form("all"),
+    x_gemini_key: Optional[str] = Header(default=None),
+    user=Depends(get_current_user),
+):
+    if target_column not in ("all", "eval_grade", "test1_grade", "test2_grade", "exam_grade"):
+        raise HTTPException(status_code=400, detail="عمود النقاط غير صالح")
+
+    with get_db() as conn:
+        cls = conn.execute(
+            "SELECT * FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])
+        ).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+        students = [
+            dict(s)
+            for s in conn.execute(
+                "SELECT * FROM students WHERE class_id = ? ORDER BY row_index ASC", (class_id,)
+            ).fetchall()
+        ]
+
+    if user["scans_used"] >= user["scan_quota"] and user["role"] != "admin":
+        raise HTTPException(
+            status_code=403,
+            detail=f"لقد استنفدت رصيد المسح الشهري ({user['scan_quota']} عملية). يرجى ترقية باقتك أو التواصل مع الإدارة.",
+        )
+
+    img_bytes = await image.read()
+    try:
+        scan_result = await scan_grade_sheet(
+            image_bytes=img_bytes,
+            students=students,
+            target_column=target_column,
+            max_grade=cls["max_grade"],
+            level=cls["level"],
+            has_test2=bool(cls["has_test2"]),
+            api_key_override=x_gemini_key,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"خطأ أثناء تحليل الصورة: {str(e)}")
+
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO scan_logs (class_id, target_column, mode, matched_count, flagged_count)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                class_id,
+                target_column,
+                scan_result["mode"],
+                scan_result["matched_count"],
+                scan_result["flagged_count"],
+            ),
+        )
+        conn.execute(
+            "UPDATE users SET scans_used = scans_used + 1 WHERE id = ?", (user["id"],)
+        )
+
+    return scan_result
+
+
+# ---------- Safe In-Place Excel Export (100% Original Raqmana Preservation for ALL Sheets) ----------
+class UpdateStudentInfoRequest(BaseModel):
+    last_name: str
+    first_name: str
+    student_code: Optional[str] = None
+    birth_date: Optional[str] = None
+
+
+@app.put("/api/classes/{class_id}/students/{student_id}")
+def update_student_info(
+    class_id: int,
+    student_id: int,
+    req: UpdateStudentInfoRequest,
+    user=Depends(get_current_user),
+):
+    with get_db() as conn:
+        cls = conn.execute(
+            "SELECT * FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])
+        ).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+        st = conn.execute(
+            "SELECT * FROM students WHERE id = ? AND class_id = ?", (student_id, class_id)
+        ).fetchone()
+        if not st:
+            raise HTTPException(status_code=404, detail="التلميذ غير موجود")
+
+        conn.execute(
+            """
+            UPDATE students
+            SET last_name = ?, first_name = ?, student_code = ?, birth_date = ?
+            WHERE id = ? AND class_id = ?
+            """,
+            (
+                req.last_name.strip(),
+                req.first_name.strip(),
+                req.student_code.strip() if req.student_code is not None else st["student_code"],
+                req.birth_date.strip() if req.birth_date is not None else st["birth_date"],
+                student_id,
+                class_id,
+            ),
+        )
+        updated_st = dict(
+            conn.execute("SELECT * FROM students WHERE id = ?", (student_id,)).fetchone()
+        )
+    return {"student": updated_st, "saved": True}
+
+
+@app.get("/api/classes/{class_id}/export-excel")
+def export_class_excel(class_id: int, user=Depends(get_current_user)):
+    from urllib.parse import quote
+
+    with get_db() as conn:
+        cls = conn.execute(
+            "SELECT * FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])
+        ).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+
+        cls_dict = dict(cls)
+        wb_id = (cls_dict.get("workbook_id") or "").strip()
+        original_path = cls_dict.get("stored_excel_path", "")
+        out_name = cls_dict.get("original_filename") or f"raqmana_{class_id}.xlsx"
+        if not out_name.lower().endswith(".xlsx"):
+            out_name += ".xlsx"
+
+        # If this class belongs to a multi-sheet Raqmana workbook, export the ENTIRE original uploaded
+        # workbook with ALL sibling classes/sheets updated in place (same format, same styles, same filename)!
+        if wb_id:
+            sibling_classes = conn.execute(
+                "SELECT * FROM classes WHERE workbook_id = ? AND user_id = ? ORDER BY id ASC",
+                (wb_id, user["id"]),
+            ).fetchall()
+            sheets_payload = []
+            for sc in sibling_classes:
+                sts = [
+                    dict(s)
+                    for s in conn.execute(
+                        "SELECT * FROM students WHERE class_id = ? ORDER BY row_index ASC",
+                        (sc["id"],),
+                    ).fetchall()
+                ]
+                sheets_payload.append({
+                    "sheet_name": sc["sheet_name"],
+                    "max_grade": sc["max_grade"],
+                    "has_test2": sc["has_test2"],
+                    "level": sc["level"],
+                    "name": sc["name"],
+                    "subject": sc["subject"],
+                    "mapping": json.loads(sc["excel_mapping_json"] or "{}"),
+                    "students": sts,
+                })
+            excel_bytes = export_raqmana_workbook_in_place(original_path, sheets_payload)
+        else:
+            students = [
+                dict(s)
+                for s in conn.execute(
+                    "SELECT * FROM students WHERE class_id = ? ORDER BY row_index ASC", (class_id,)
+                ).fetchall()
+            ]
+            mapping = json.loads(cls_dict.get("excel_mapping_json") or "{}")
+            excel_bytes = export_raqmana_excel_in_place(
+                original_excel_path=original_path,
+                mapping=mapping,
+                students=students,
+                class_info=cls_dict,
+            )
+
+    encoded_name = quote(out_name)
+    return Response(
+        content=excel_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f"attachment; filename=\"raqmana.xlsx\"; filename*=UTF-8''{encoded_name}"
+        },
+    )
+
+
+# ---------- AI Exam / Test Auto-Grader ----------
+@app.post("/api/grader/evaluate")
+async def grade_student_paper(
+    student_papers: List[UploadFile] = File(...),
+    subject_file: Optional[UploadFile] = File(default=None),
+    rubric_file: Optional[UploadFile] = File(default=None),
+    subject_text: str = Form(""),
+    rubric_text: str = Form(""),
+    max_grade: float = Form(20.0),
+    subject_name: str = Form(""),
+    education_level: str = Form("middle"),
+    grade_year: str = Form(""),
+    confirmed_rubric_json: str = Form(""),
+    x_gemini_key: Optional[str] = Header(default=None),
+    user=Depends(get_current_user),
+):
+    ensure_trial_available(user)
+
+    papers_payload = []
+    for f in student_papers:
+        papers_payload.append({
+            "bytes": await f.read(),
+            "filename": f.filename or "student_paper.jpg",
+        })
+    if not papers_payload:
+        raise HTTPException(status_code=400, detail="يرجى رفع صفحة واحدة على الأقل من ورقة التلميذ")
+
+    subject_bytes = await subject_file.read() if subject_file else None
+    rubric_bytes = await rubric_file.read() if rubric_file else None
+    confirmed_sections = None
+    if confirmed_rubric_json.strip():
+        try:
+            confirmed_sections = json.loads(confirmed_rubric_json)
+        except Exception:
+            confirmed_sections = None
+
+    try:
+        result = await evaluate_student_paper(
+            student_papers=papers_payload,
+            subject_bytes=subject_bytes,
+            subject_filename=subject_file.filename if subject_file else "",
+            subject_text=subject_text,
+            rubric_bytes=rubric_bytes,
+            rubric_filename=rubric_file.filename if rubric_file else "",
+            rubric_text=rubric_text,
+            max_grade=max_grade,
+            subject_name=subject_name,
+            education_level=education_level,
+            grade_year=grade_year,
+            confirmed_sections=confirmed_sections,
+            api_key_override=x_gemini_key,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"تعذر تصحيح الورقة: {str(e)}")
+
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE users SET scans_used = scans_used + 1 WHERE id = ?", (user["id"],)
+        )
+
+    return result
+
+
+@app.post("/api/grader/regrade-item")
+async def regrade_item_endpoint(
+    req: RegradeItemRequest,
+    x_gemini_key: Optional[str] = Header(default=None),
+    user=Depends(get_current_user),
+):
+    """Re-grades a single answer after the teacher manually fixed a guessed/misread word."""
+    try:
+        return await regrade_single_answer(
+            question=req.question,
+            corrected_student_text=req.corrected_student_text,
+            model_expected=req.model_expected,
+            max_points=req.max_points,
+            subject_name=req.subject_name,
+            api_key_override=x_gemini_key,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/grader/extract-preview")
+async def extract_document_preview(
+    file: UploadFile = File(...),
+    user=Depends(get_current_user),
+):
+    """Extracts readable text and auto-detects subject, level, and grade year from Word (.docx) or PDF (.pdf)."""
+    raw = await file.read()
+    fname = (file.filename or "").lower()
+    text = ""
+    ftype = "image"
+    if fname.endswith(".docx"):
+        text = _extract_docx_text(raw)
+        ftype = "docx"
+    elif fname.endswith(".pdf"):
+        text = _extract_pdf_text(raw)
+        ftype = "pdf"
+    det_level, det_year = detect_level_and_year_from_text(text)
+    det_subj = detect_subject_from_text(text)
+    eff_max = 10.0 if det_level == "primary" else 20.0
+    _, parsed_sections = parse_rubric_structure(text, fallback_subject=det_subj, max_grade=eff_max)
+    return {
+        "type": ftype,
+        "filename": file.filename,
+        "text": text,
+        "detected_subject": det_subj,
+        "detected_level": det_level,
+        "detected_grade_year": det_year,
+        "parsed_sections": parsed_sections,
+    }
+
+
+# ---------- Attendance & 10-Criteria Continuous Assessment ----------
+@app.get("/api/classes/{class_id}/continuous-assessment")
+def get_continuous_assessment(class_id: int, user=Depends(get_current_user)):
+    with get_db() as conn:
+        cls = conn.execute(
+            "SELECT * FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])
+        ).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+        rows = conn.execute(
+            """
+            SELECT s.id AS student_id, s.last_name, s.first_name, s.eval_grade,
+                   ca.behavior, ca.attendance_score, ca.tools, ca.notebook,
+                   ca.participation, ca.effectiveness, ca.written_work,
+                   ca.homework, ca.teamwork, ca.initiative, ca.total_score,
+                   (CASE WHEN ca.id IS NOT NULL THEN 1 ELSE 0 END) AS is_evaluated,
+                   (SELECT COUNT(*) FROM attendance_records ar WHERE ar.student_id = s.id AND ar.status = 'absent') AS absent_days,
+                   (SELECT COUNT(*) FROM attendance_records ar WHERE ar.student_id = s.id AND ar.status = 'late') AS late_days
+            FROM students s
+            LEFT JOIN continuous_assessments ca ON ca.student_id = s.id
+            WHERE s.class_id = ?
+            ORDER BY s.row_index ASC
+            """,
+            (class_id,),
+        ).fetchall()
+    items = []
+    for r in rows:
+        d = dict(r)
+        for col in (
+            "behavior", "attendance_score", "tools", "notebook",
+            "participation", "effectiveness", "written_work",
+            "homework", "teamwork", "initiative", "total_score",
+        ):
+            if d[col] is None:
+                d[col] = 0.0
+        items.append(d)
+    return {"class": dict(cls), "items": items}
+
+
+@app.put("/api/classes/{class_id}/continuous-assessment/{student_id}")
+def save_student_continuous_assessment(
+    class_id: int,
+    student_id: int,
+    req: ContinuousAssessmentRequest,
+    user=Depends(get_current_user),
+):
+    with get_db() as conn:
+        cls = conn.execute(
+            "SELECT * FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])
+        ).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+        st = conn.execute(
+            "SELECT id FROM students WHERE id = ? AND class_id = ?", (student_id, class_id)
+        ).fetchone()
+        if not st:
+            raise HTTPException(status_code=404, detail="التلميذ غير موجود")
+
+        if cls["level"] == "middle":
+            # Official Middle School 3-pillar / 8-criteria grid (total = 20 pts):
+            # Pillar 1 (6): attendance_score(2) + behavior(2) + tools(2)
+            # Pillar 2 (7): participation(4) + teamwork(3)
+            # Pillar 3 (7): homework(3) + written_work(2) + initiative(2)
+            att = max(0.0, min(2.0, req.attendance_score))
+            b = max(0.0, min(2.0, req.behavior))
+            tl = max(0.0, min(2.0, req.tools))
+            nb = 0.0
+            pa = max(0.0, min(4.0, req.participation))
+            ef = 0.0
+            tw = max(0.0, min(3.0, req.teamwork))
+            hw = max(0.0, min(3.0, req.homework))
+            ww = max(0.0, min(2.0, req.written_work))
+            ini = max(0.0, min(2.0, req.initiative))
+        else:
+            b = max(0.0, min(2.0, req.behavior))
+            att = max(0.0, min(2.0, req.attendance_score))
+            tl = max(0.0, min(2.0, req.tools))
+            nb = max(0.0, min(1.0, req.notebook))
+            pa = max(0.0, min(2.0, req.participation))
+            ef = max(0.0, min(3.0, req.effectiveness))
+            ww = max(0.0, min(2.0, req.written_work))
+            hw = max(0.0, min(3.0, req.homework))
+            tw = max(0.0, min(2.0, req.teamwork))
+            ini = max(0.0, min(1.0, req.initiative))
+        total = round(b + att + tl + nb + pa + ef + ww + hw + tw + ini, 2)
+
+        conn.execute(
+            """
+            INSERT INTO continuous_assessments (
+                class_id, student_id, behavior, attendance_score, tools, notebook,
+                participation, effectiveness, written_work, homework, teamwork, initiative, total_score
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(student_id) DO UPDATE SET
+                behavior=excluded.behavior,
+                attendance_score=excluded.attendance_score,
+                tools=excluded.tools,
+                notebook=excluded.notebook,
+                participation=excluded.participation,
+                effectiveness=excluded.effectiveness,
+                written_work=excluded.written_work,
+                homework=excluded.homework,
+                teamwork=excluded.teamwork,
+                initiative=excluded.initiative,
+                total_score=excluded.total_score,
+                updated_at=CURRENT_TIMESTAMP
+            """,
+            (class_id, student_id, b, att, tl, nb, pa, ef, ww, hw, tw, ini, total),
+        )
+    return {"student_id": student_id, "total_score": total}
+
+
+@app.post("/api/classes/{class_id}/continuous-assessment/sync-to-gradebook")
+def sync_continuous_assessment_to_gradebook(class_id: int, user=Depends(get_current_user)):
+    """Pushes all evaluated continuous assessment totals directly into students.eval_grade."""
+    with get_db() as conn:
+        cls = conn.execute(
+            "SELECT * FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])
+        ).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+        level = cls["level"]
+        max_grade = cls["max_grade"]
+        has_test2 = bool(cls["has_test2"]) and level != "primary"
+
+        rows = conn.execute(
+            """
+            SELECT s.*, ca.total_score
+            FROM students s
+            JOIN continuous_assessments ca ON ca.student_id = s.id
+            WHERE s.class_id = ?
+            """,
+            (class_id,),
+        ).fetchall()
+
+        synced = 0
+        for r in rows:
+            score_val = (r["total_score"] / 2.0) if max_grade <= 10.0 else r["total_score"]
+            ev_str = f"{score_val:.2f}".rstrip("0").rstrip(".")
+            avg = compute_student_average(
+                ev_str,
+                r["test1_grade"],
+                r["test2_grade"],
+                r["exam_grade"],
+                level=level,
+                max_grade=max_grade,
+                has_test2=has_test2,
+            )
+            conn.execute(
+                "UPDATE students SET eval_grade = ?, average = ? WHERE id = ?",
+                (ev_str, avg, r["id"]),
+            )
+            synced += 1
+
+    return {"synced_count": synced}
+
+
+@app.get("/api/classes/{class_id}/attendance")
+def get_class_attendance(
+    class_id: int,
+    record_date: str = "",
+    user=Depends(get_current_user),
+):
+    date_str = record_date.strip() or datetime.date.today().isoformat()
+    with get_db() as conn:
+        cls = conn.execute(
+            "SELECT id FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])
+        ).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+        rows = conn.execute(
+            """
+            SELECT s.id AS student_id, s.last_name, s.first_name,
+                   COALESCE(ar.status, 'present') AS status,
+                   COALESCE(ar.note, '') AS note,
+                   (SELECT COUNT(*) FROM attendance_records a2 WHERE a2.student_id = s.id AND a2.status = 'absent') AS total_absences,
+                   (SELECT COUNT(*) FROM attendance_records a2 WHERE a2.student_id = s.id AND a2.status = 'late') AS total_lates
+            FROM students s
+            LEFT JOIN attendance_records ar ON ar.student_id = s.id AND ar.record_date = ?
+            WHERE s.class_id = ?
+            ORDER BY s.row_index ASC
+            """,
+            (date_str, class_id),
+        ).fetchall()
+    return {"record_date": date_str, "records": [dict(r) for r in rows]}
+
+
+@app.put("/api/classes/{class_id}/attendance")
+def save_class_attendance(
+    class_id: int,
+    req: AttendanceSaveRequest,
+    user=Depends(get_current_user),
+):
+    with get_db() as conn:
+        cls = conn.execute(
+            "SELECT id FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])
+        ).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+        for ent in req.entries:
+            status = ent.status if ent.status in ("present", "absent", "late", "excused") else "present"
+            conn.execute(
+                """
+                INSERT INTO attendance_records (class_id, student_id, record_date, status, note)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(class_id, student_id, record_date) DO UPDATE SET
+                    status=excluded.status,
+                    note=excluded.note
+                """,
+                (class_id, ent.student_id, req.record_date, status, ent.note.strip()),
+            )
+    return {"saved": True, "count": len(req.entries)}
+
+
+# ---------- Graded Papers History & Individual Student Profile ----------
+class SaveGradedPaperRequest(BaseModel):
+    class_id: Optional[int] = None
+    student_id: Optional[int] = None
+    student_name: str = ""
+    class_name: str = ""
+    subject_name: str = ""
+    grade_year: str = ""
+    total_score: float = 0.0
+    max_score: float = 20.0
+    handwriting_quality: str = ""
+    pedagogical_remark: str = ""
+    result_json: dict = {}
+
+
+@app.post("/api/grader/history")
+def save_graded_paper_history(req: SaveGradedPaperRequest, user=Depends(get_current_user)):
+    with get_db() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO graded_papers (
+                user_id, class_id, student_id, student_name, class_name, subject_name,
+                grade_year, total_score, max_score, handwriting_quality, pedagogical_remark, result_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user["id"],
+                req.class_id,
+                req.student_id,
+                req.student_name.strip(),
+                req.class_name.strip(),
+                req.subject_name.strip(),
+                req.grade_year.strip(),
+                req.total_score,
+                req.max_score,
+                req.handwriting_quality.strip(),
+                req.pedagogical_remark.strip(),
+                json.dumps(req.result_json, ensure_ascii=False),
+            ),
+        )
+        new_id = cur.lastrowid
+    return {"id": new_id, "saved": True}
+
+
+@app.get("/api/grader/history")
+def list_graded_paper_history(
+    student_id: Optional[int] = None,
+    limit: int = 30,
+    user=Depends(get_current_user),
+):
+    safe_limit = max(1, min(100, limit))
+    with get_db() as conn:
+        if student_id is not None:
+            rows = conn.execute(
+                """
+                SELECT * FROM graded_papers
+                WHERE user_id = ? AND student_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (user["id"], student_id, safe_limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM graded_papers
+                WHERE user_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (user["id"], safe_limit),
+            ).fetchall()
+    items = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["result_json"] = json.loads(d.get("result_json") or "{}")
+        except Exception:
+            d["result_json"] = {}
+        items.append(d)
+    return {"items": items}
+
+
+@app.delete("/api/grader/history/{paper_id}")
+def delete_graded_paper_history(paper_id: int, user=Depends(get_current_user)):
+    with get_db() as conn:
+        res = conn.execute(
+            "DELETE FROM graded_papers WHERE id = ? AND user_id = ?", (paper_id, user["id"])
+        )
+        if res.rowcount == 0:
+            raise HTTPException(status_code=404, detail="السجل غير موجود")
+    return {"deleted": True}
+
+
+@app.get("/api/students/{student_id}/profile")
+def get_student_profile(student_id: int, user=Depends(get_current_user)):
+    with get_db() as conn:
+        st = conn.execute(
+            """
+            SELECT s.*, c.user_id AS owner_id, c.name AS class_name, c.subject AS class_subject,
+                   c.level AS class_level, c.max_grade AS class_max_grade, c.has_test2 AS class_has_test2,
+                   c.term AS class_term, c.academic_year AS class_academic_year
+            FROM students s
+            JOIN classes c ON c.id = s.class_id
+            WHERE s.id = ? AND c.user_id = ?
+            """,
+            (student_id, user["id"]),
+        ).fetchone()
+        if not st:
+            raise HTTPException(status_code=404, detail="التلميذ غير موجود")
+
+        class_id = st["class_id"]
+        all_class_students = conn.execute(
+            "SELECT id, average FROM students WHERE class_id = ?", (class_id,)
+        ).fetchall()
+        graded_avgs = sorted(
+            [r["average"] for r in all_class_students if r["average"] is not None],
+            reverse=True,
+        )
+        rank = None
+        if st["average"] is not None and graded_avgs:
+            rank = graded_avgs.index(st["average"]) + 1
+        class_avg = round(sum(graded_avgs) / len(graded_avgs), 2) if graded_avgs else None
+
+        ca_row = conn.execute(
+            "SELECT * FROM continuous_assessments WHERE student_id = ?", (student_id,)
+        ).fetchone()
+        att_rows = conn.execute(
+            """
+            SELECT record_date, status, note
+            FROM attendance_records
+            WHERE student_id = ?
+            ORDER BY record_date DESC
+            LIMIT 20
+            """,
+            (student_id,),
+        ).fetchall()
+        absences = conn.execute(
+            "SELECT COUNT(*) AS c FROM attendance_records WHERE student_id = ? AND status = 'absent'",
+            (student_id,),
+        ).fetchone()["c"]
+        lates = conn.execute(
+            "SELECT COUNT(*) AS c FROM attendance_records WHERE student_id = ? AND status = 'late'",
+            (student_id,),
+        ).fetchone()["c"]
+        excused = conn.execute(
+            "SELECT COUNT(*) AS c FROM attendance_records WHERE student_id = ? AND status = 'excused'",
+            (student_id,),
+        ).fetchone()["c"]
+
+        papers = conn.execute(
+            """
+            SELECT id, student_name, subject_name, grade_year, total_score, max_score,
+                   handwriting_quality, pedagogical_remark, created_at
+            FROM graded_papers
+            WHERE user_id = ? AND student_id = ?
+            ORDER BY created_at DESC, id DESC
+            LIMIT 10
+            """,
+            (user["id"], student_id),
+        ).fetchall()
+
+    return {
+        "student": dict(st),
+        "rank": rank,
+        "graded_total": len(graded_avgs),
+        "total_students": len(all_class_students),
+        "class_average": class_avg,
+        "continuous_assessment": dict(ca_row) if ca_row else None,
+        "attendance": {
+            "absences": absences,
+            "lates": lates,
+            "excused": excused,
+            "recent": [dict(a) for a in att_rows],
+        },
+        "graded_papers": [dict(p) for p in papers],
+    }
+
+
+# ---------- BEM Official Exam Generator & DOCX Export ----------
+class GenerateBemExamRequest(BaseModel):
+    subject: str
+    grade_year: str = "السنة الرابعة متوسط (BEM)"
+    exam_type: str = "اختبار"
+    term: str = "الفصل الأول"
+    topic: str = ""
+    duration: str = "ساعة ونصف (01 سا و 30 د)"
+    difficulty: str = "متوسط (مطابق للبيام)"
+    extra_instructions: str = ""
+
+
+class ExportBemDocxRequest(BaseModel):
+    exam: Dict[str, Any]
+    include_correction: bool = True
+
+
+@app.post("/api/exams/generate-bem")
+async def api_generate_bem_exam(
+    req: GenerateBemExamRequest,
+    x_gemini_key: Optional[str] = Header(default=None),
+    user=Depends(get_current_user),
+):
+    ensure_trial_available(user)
+    exam = await generate_bem_exam(
+        subject=req.subject,
+        grade_year=req.grade_year,
+        exam_type=req.exam_type,
+        term=req.term,
+        topic=req.topic,
+        duration=req.duration,
+        difficulty=req.difficulty,
+        extra_instructions=req.extra_instructions,
+        api_key_override=x_gemini_key,
+    )
+    with get_db() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO generated_exams (user_id, title, subject, grade_year, exam_type, exam_json)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user["id"],
+                exam.get("header", {}).get("title", f"{req.exam_type} {req.subject}"),
+                req.subject,
+                req.grade_year,
+                req.exam_type,
+                json.dumps(exam, ensure_ascii=False),
+            ),
+        )
+        exam_id = cur.lastrowid
+    increment_user_trial(user["id"])
+    return {"id": exam_id, "exam": exam}
+
+
+@app.get("/api/exams/saved")
+def list_saved_exams(user=Depends(get_current_user)):
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM generated_exams WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 30",
+            (user["id"],),
+        ).fetchall()
+    items = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["exam_json"] = json.loads(d.get("exam_json") or "{}")
+        except Exception:
+            d["exam_json"] = {}
+        items.append(d)
+    return {"items": items}
+
+
+@app.delete("/api/exams/saved/{exam_id}")
+def delete_saved_exam(exam_id: int, user=Depends(get_current_user)):
+    with get_db() as conn:
+        conn.execute("DELETE FROM generated_exams WHERE id = ? AND user_id = ?", (exam_id, user["id"]))
+    return {"deleted": True}
+
+
+@app.post("/api/exams/export-docx")
+def api_export_bem_docx(req: ExportBemDocxRequest, user=Depends(get_current_user)):
+    docx_bytes = export_bem_exam_docx(
+        exam=req.exam,
+        school_name=user.get("school_name") or "",
+        wilaya=user.get("wilaya") or "عين الدفلى",
+        teacher_name=user.get("full_name") or "الأستاذ محمد فتحة",
+        include_correction=req.include_correction,
+    )
+    return Response(
+        content=docx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": 'attachment; filename="alfateh_bem_exam.docx"'},
+    )
+
+
+# ---------- Daily Lesson Logs (الدفتر اليومي) & Seating Quick Actions ----------
+class CreateLessonLogRequest(BaseModel):
+    log_date: str
+    unit_name: str = ""
+    lesson_title: str
+    progress_note: str = ""
+    homework: str = ""
+
+
+class SeatingQuickActionRequest(BaseModel):
+    student_id: int
+    action: str  # "participation_plus" | "absent" | "late" | "tools_minus"
+    record_date: str = ""
+
+
+@app.get("/api/classes/{class_id}/lesson-logs")
+def get_lesson_logs(class_id: int, user=Depends(get_current_user)):
+    with get_db() as conn:
+        cls = conn.execute("SELECT id FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+        rows = conn.execute(
+            "SELECT * FROM lesson_logs WHERE class_id = ? ORDER BY log_date DESC, id DESC LIMIT 60",
+            (class_id,),
+        ).fetchall()
+    return {"items": [dict(r) for r in rows]}
+
+
+@app.post("/api/classes/{class_id}/lesson-logs")
+def create_lesson_log(class_id: int, req: CreateLessonLogRequest, user=Depends(get_current_user)):
+    with get_db() as conn:
+        cls = conn.execute("SELECT id FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+        cur = conn.execute(
+            """
+            INSERT INTO lesson_logs (user_id, class_id, log_date, unit_name, lesson_title, progress_note, homework)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user["id"],
+                class_id,
+                req.log_date.strip() or datetime.date.today().isoformat(),
+                req.unit_name.strip(),
+                req.lesson_title.strip(),
+                req.progress_note.strip(),
+                req.homework.strip(),
+            ),
+        )
+        new_id = cur.lastrowid
+    return {"id": new_id, "saved": True}
+
+
+@app.delete("/api/lesson-logs/{log_id}")
+def delete_lesson_log(log_id: int, user=Depends(get_current_user)):
+    with get_db() as conn:
+        conn.execute("DELETE FROM lesson_logs WHERE id = ? AND user_id = ?", (log_id, user["id"]))
+    return {"deleted": True}
+
+
+@app.post("/api/classes/{class_id}/seating-quick-action")
+def seating_quick_action(class_id: int, req: SeatingQuickActionRequest, user=Depends(get_current_user)):
+    date_str = req.record_date.strip() or datetime.date.today().isoformat()
+    with get_db() as conn:
+        cls = conn.execute("SELECT * FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+        st = conn.execute("SELECT id, last_name, first_name FROM students WHERE id = ? AND class_id = ?", (req.student_id, class_id)).fetchone()
+        if not st:
+            raise HTTPException(status_code=404, detail="التلميذ غير موجود")
+
+        if req.action in ("absent", "late"):
+            conn.execute(
+                """
+                INSERT INTO attendance_records (class_id, student_id, record_date, status, note)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(class_id, student_id, record_date) DO UPDATE SET status=excluded.status
+                """,
+                (class_id, req.student_id, date_str, req.action, "مسجّل من مخطط الجلوس"),
+            )
+            return {"ok": True, "message": f"تم تسجيل {'غياب' if req.action == 'absent' else 'تأخر'} للتلميذ {st['last_name']} {st['first_name']}"}
+
+        # Update continuous assessment participation or tools
+        ca = conn.execute("SELECT * FROM continuous_assessments WHERE student_id = ?", (req.student_id,)).fetchone()
+        cur_vals = dict(ca) if ca else {
+            "behavior": 2.0, "attendance_score": 2.0, "tools": 2.0, "notebook": 0.0,
+            "participation": 2.0, "effectiveness": 0.0, "written_work": 1.0,
+            "homework": 2.0, "teamwork": 2.0, "initiative": 1.0,
+        }
+        max_part = 4.0 if cls["level"] == "middle" else 2.0
+        if req.action == "participation_plus":
+            cur_vals["participation"] = min(max_part, round((cur_vals.get("participation") or 0.0) + 0.5, 2))
+            msg = f"تمت إضافة +0.5 للمشاركة ({cur_vals['participation']}/{max_part}) — {st['last_name']} {st['first_name']}"
+        else:
+            cur_vals["tools"] = max(0.0, round((cur_vals.get("tools") or 2.0) - 0.5, 2))
+            msg = f"تم خصم -0.5 لنسيان الأدوات ({cur_vals['tools']}/2) — {st['last_name']} {st['first_name']}"
+
+        total = round(
+            sum(
+                float(cur_vals.get(k) or 0.0)
+                for k in ("behavior", "attendance_score", "tools", "notebook", "participation", "effectiveness", "written_work", "homework", "teamwork", "initiative")
+            ),
+            2,
+        )
+        conn.execute(
+            """
+            INSERT INTO continuous_assessments (
+                class_id, student_id, behavior, attendance_score, tools, notebook,
+                participation, effectiveness, written_work, homework, teamwork, initiative, total_score
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(student_id) DO UPDATE SET
+                participation=excluded.participation,
+                tools=excluded.tools,
+                total_score=excluded.total_score,
+                updated_at=CURRENT_TIMESTAMP
+            """,
+            (
+                class_id, req.student_id,
+                cur_vals["behavior"], cur_vals["attendance_score"], cur_vals["tools"], cur_vals["notebook"],
+                cur_vals["participation"], cur_vals["effectiveness"], cur_vals["written_work"],
+                cur_vals["homework"], cur_vals["teamwork"], cur_vals["initiative"], total,
+            ),
+        )
+    return {"ok": True, "total_score": total, "message": msg}
+
+
+# ---------- 3-Term Annual Average Tracker (م.س = (ف1 + ف2 + ف3) / 3) ----------
+class TermRecordEntry(BaseModel):
+    student_id: int
+    term1_avg: Optional[float] = None
+    term2_avg: Optional[float] = None
+    term3_avg: Optional[float] = None
+
+
+class SaveTermRecordsRequest(BaseModel):
+    entries: List[TermRecordEntry]
+
+
+@app.get("/api/classes/{class_id}/term-tracker")
+def get_term_tracker(class_id: int, user=Depends(get_current_user)):
+    with get_db() as conn:
+        cls = conn.execute("SELECT * FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+        rows = conn.execute(
+            """
+            SELECT s.id AS student_id, s.last_name, s.first_name, s.average AS current_avg,
+                   tr.term1_avg, tr.term2_avg, tr.term3_avg, tr.annual_avg
+            FROM students s
+            LEFT JOIN student_term_records tr ON tr.student_id = s.id
+            WHERE s.class_id = ?
+            ORDER BY s.row_index ASC
+            """,
+            (class_id,),
+        ).fetchall()
+    items = []
+    for r in rows:
+        d = dict(r)
+        if d["term1_avg"] is None and d["current_avg"] is not None:
+            d["term1_avg"] = d["current_avg"]
+        vals = [x for x in (d["term1_avg"], d["term2_avg"], d["term3_avg"]) if x is not None]
+        if vals and d["annual_avg"] is None:
+            d["annual_avg"] = round(sum(vals) / len(vals), 2)
+        items.append(d)
+    return {"class": dict(cls), "items": items}
+
+
+@app.put("/api/classes/{class_id}/term-tracker")
+def save_term_tracker(class_id: int, req: SaveTermRecordsRequest, user=Depends(get_current_user)):
+    with get_db() as conn:
+        cls = conn.execute("SELECT id FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])).fetchone()
+        if not cls:
+            raise HTTPException(status_code=404, detail="الفوج غير موجود")
+        for ent in req.entries:
+            vals = [x for x in (ent.term1_avg, ent.term2_avg, ent.term3_avg) if x is not None]
+            annual = round(sum(vals) / len(vals), 2) if vals else None
+            conn.execute(
+                """
+                INSERT INTO student_term_records (class_id, student_id, term1_avg, term2_avg, term3_avg, annual_avg)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(student_id) DO UPDATE SET
+                    term1_avg=excluded.term1_avg,
+                    term2_avg=excluded.term2_avg,
+                    term3_avg=excluded.term3_avg,
+                    annual_avg=excluded.annual_avg,
+                    updated_at=CURRENT_TIMESTAMP
+                """,
+                (class_id, ent.student_id, ent.term1_avg, ent.term2_avg, ent.term3_avg, annual),
+            )
+    return {"saved": True, "count": len(req.entries)}
+
+
+# ---------- Class Error Heatmap & Remedial Session Plan (from Graded Papers) ----------
+@app.get("/api/grader/error-analysis")
+def get_grader_error_analysis(subject: str = "", user=Depends(get_current_user)):
+    with get_db() as conn:
+        if subject.strip():
+            rows = conn.execute(
+                "SELECT * FROM graded_papers WHERE user_id = ? AND subject_name LIKE ? ORDER BY id DESC LIMIT 100",
+                (user["id"], f"%{subject.strip()}%"),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM graded_papers WHERE user_id = ? ORDER BY id DESC LIMIT 100",
+                (user["id"],),
+            ).fetchall()
+
+    q_stats: Dict[str, Dict[str, Any]] = {}
+    scores = []
+    for r in rows:
+        scores.append((float(r["total_score"] or 0), float(r["max_score"] or 20)))
+        try:
+            res = json.loads(r["result_json"] or "{}")
+        except Exception:
+            res = {}
+        sections = res.get("sections") or []
+        for sec in sections:
+            sec_title = sec.get("section_title", "")
+            for it in sec.get("items", []):
+                q_key = f"{sec_title} — {it.get('question', '')}".strip(" —")
+                if q_key not in q_stats:
+                    q_stats[q_key] = {
+                        "question": q_key,
+                        "attempts": 0,
+                        "correct_count": 0,
+                        "partial_count": 0,
+                        "wrong_count": 0,
+                        "sum_awarded": 0.0,
+                        "sum_max": 0.0,
+                    }
+                st = q_stats[q_key]
+                st["attempts"] += 1
+                st["sum_awarded"] += float(it.get("awarded_points") or 0)
+                st["sum_max"] += float(it.get("max_points") or 1)
+                status = it.get("status", "partial")
+                if status == "correct":
+                    st["correct_count"] += 1
+                elif status == "wrong":
+                    st["wrong_count"] += 1
+                else:
+                    st["partial_count"] += 1
+
+    analysis = []
+    for st in q_stats.values():
+        avg_pct = round((st["sum_awarded"] / st["sum_max"]) * 100, 1) if st["sum_max"] > 0 else 0.0
+        fail_pct = round(100.0 - avg_pct, 1)
+        analysis.append({
+            **st,
+            "success_pct": avg_pct,
+            "error_pct": fail_pct,
+        })
+    analysis.sort(key=lambda x: x["error_pct"], reverse=True)
+
+    remedial_plan = []
+    for item in analysis[:4]:
+        if item["error_pct"] >= 35:
+            remedial_plan.append({
+                "target": item["question"],
+                "error_pct": item["error_pct"],
+                "recommendation": f"برمجة نشاط معالجة موجه حول «{item['question']}» (نسبة التعثر {item['error_pct']}%) مع أمثلة تطبيقية وتصحيح جماعي على السبورة.",
+            })
+
+    avg_score = round(sum(s[0] for s in scores) / len(scores), 2) if scores else 0.0
+    return {
+        "papers_analyzed": len(rows),
+        "average_score": avg_score,
+        "questions": analysis,
+        "remedial_plan": remedial_plan,
+    }
+
+
+# ---------- Full Backup & Restore ----------
+@app.get("/api/backup/export")
+def export_user_backup(user=Depends(get_current_user)):
+    with get_db() as conn:
+        classes = [dict(r) for r in conn.execute("SELECT * FROM classes WHERE user_id = ?", (user["id"],)).fetchall()]
+        class_ids = [c["id"] for c in classes]
+        students = []
+        ca_rows = []
+        att_rows = []
+        logs = [dict(r) for r in conn.execute("SELECT * FROM lesson_logs WHERE user_id = ?", (user["id"],)).fetchall()]
+        papers = [dict(r) for r in conn.execute("SELECT * FROM graded_papers WHERE user_id = ?", (user["id"],)).fetchall()]
+        exams = [dict(r) for r in conn.execute("SELECT * FROM generated_exams WHERE user_id = ?", (user["id"],)).fetchall()]
+        if class_ids:
+            qmarks = ",".join("?" for _ in class_ids)
+            students = [dict(r) for r in conn.execute(f"SELECT * FROM students WHERE class_id IN ({qmarks})", class_ids).fetchall()]
+            ca_rows = [dict(r) for r in conn.execute(f"SELECT * FROM continuous_assessments WHERE class_id IN ({qmarks})", class_ids).fetchall()]
+            att_rows = [dict(r) for r in conn.execute(f"SELECT * FROM attendance_records WHERE class_id IN ({qmarks})", class_ids).fetchall()]
+
+    backup = {
+        "platform": "منصة الفاتح — للدكتور محمد فتحة",
+        "exported_at": datetime.datetime.now().isoformat(),
+        "teacher": {
+            "full_name": user["full_name"],
+            "school_name": user["school_name"],
+            "wilaya": user["wilaya"],
+            "level": user["level"],
+            "subject": user["subject"],
+        },
+        "counts": {
+            "classes": len(classes),
+            "students": len(students),
+            "graded_papers": len(papers),
+            "lesson_logs": len(logs),
+            "generated_exams": len(exams),
+        },
+        "classes": classes,
+        "students": students,
+        "continuous_assessments": ca_rows,
+        "attendance_records": att_rows,
+        "lesson_logs": logs,
+        "graded_papers": papers,
+        "generated_exams": exams,
+    }
+    return Response(
+        content=json.dumps(backup, ensure_ascii=False, indent=2).encode("utf-8"),
+        media_type="application/json",
+        headers={"Content-Disposition": 'attachment; filename="alfateh_backup.json"'},
+    )
+
+
+# ---------- Active Learning Strategies Generator (5 Strategies + Printable Posters) ----------
+class ActiveLearningRequest(BaseModel):
+    education_level: str = "middle"  # primary | middle | high
+    grade_year: str = "السنة الثانية متوسط"
+    subject: str = "التاريخ والجغرافيا"
+    lesson_element: str
+    target_product: str
+    duration_minutes: int = 15
+
+
+@app.post("/api/active-learning/generate")
+async def api_generate_active_learning(
+    req: ActiveLearningRequest,
+    x_gemini_key: Optional[str] = Header(default=None),
+    user=Depends(get_current_user),
+):
+    if not req.lesson_element.strip() or not req.target_product.strip():
+        raise HTTPException(status_code=400, detail="يرجى إدخال العنصر من الدرس والمنتج المنتظر")
+    ensure_trial_available(user)
+    res = await generate_active_learning_strategies(
+        education_level=req.education_level,
+        grade_year=req.grade_year,
+        subject=req.subject,
+        lesson_element=req.lesson_element.strip(),
+        target_product=req.target_product.strip(),
+        duration_minutes=req.duration_minutes,
+        api_key_override=x_gemini_key,
+    )
+    increment_user_trial(user["id"])
+    return res
+
+
+# ---------- Paid Subscriptions (3 Free Trials + 3 BaridiMob Packages) ----------
+BILLING_PLANS: Dict[str, Dict[str, Any]] = {
+    "term": {
+        "key": "term",
+        "name": "الباقة الفصلية",
+        "price_dzd": 1000,
+        "duration_label": "فصل دراسي كامل (4 أشهر)",
+        "duration_days": 120,
+        "quota": 5000,
+        "badge": "اقتصادية للفصل",
+        "features": [
+            "تصحيح أوراق التلاميذ بالقلم الأحمر والتبرير بلا قيود",
+            "مسح كشوف النقاط بالكاميرا وحقن إكسل الرقمنة",
+            "مولّد مواضيع البيام (BEM) وتصدير Word",
+            "مولّد استراتيجيات التعلم النشط والملصقات",
+        ],
+    },
+    "annual": {
+        "key": "annual",
+        "name": "الباقة السنوية",
+        "price_dzd": 3000,
+        "duration_label": "سنة دراسية كاملة (12 شهراً)",
+        "duration_days": 365,
+        "quota": 25000,
+        "badge": "الأكثر اختياراً ⭐",
+        "features": [
+            "جميع خصائص المنصة مفتوحة طوال السنة الدراسية",
+            "متابعة الفصول الثلاثة والمعدل السنوي (م.س)",
+            "خريطة الأخطاء الشائعة وحصص المعالجة البيداغوجية",
+            "الشهادات، محاضر مجالس الأقسام، والنسخ الاحتياطي",
+        ],
+    },
+    "lifetime": {
+        "key": "lifetime",
+        "name": "الباقة المفتوحة",
+        "price_dzd": 5000,
+        "duration_label": "اشتراك مفتوح مدى الحياة بدون تجديد",
+        "duration_days": 0,
+        "quota": 999999,
+        "badge": "الأفضل قيمة 👑",
+        "features": [
+            "وصول دائم ومفتوح لجميع الخصائص والتحديثات المستقبلية",
+            "رصيد غير محدود للمصحح الآلي ومولّد المواضيع والتعلم النشط",
+            "أولوية الدعم الفني المباشر في منصة الفاتح",
+            "دفع لمرة واحدة فقط دون أي اشتراك متكرر",
+        ],
+    },
+}
+
+RECEIPTS_DIR = os.path.join(UPLOAD_DIR, "receipts")
+os.makedirs(RECEIPTS_DIR, exist_ok=True)
+
+
+def get_baridimob_settings(conn) -> Dict[str, str]:
+    rows = conn.execute("SELECT key, value FROM platform_settings").fetchall()
+    data = {r["key"]: r["value"] for r in rows}
+    return {
+        "baridimob_rip": data.get("baridimob_rip", "00799999000000000000"),
+        "baridimob_ccp": data.get("baridimob_ccp", "00000000 / 00"),
+        "baridimob_holder": data.get("baridimob_holder", "الدكتور محمد فتحة — منصة الفاتح"),
+        "baridimob_phone": data.get("baridimob_phone", "0550 00 00 00"),
+        "baridimob_note": data.get("baridimob_note", ""),
+    }
+
+
+def ensure_trial_available(user: Dict[str, Any]):
+    if user.get("role") == "admin":
+        return
+    plan = user.get("plan") or "free"
+    if plan in ("term", "annual", "lifetime", "pro", "school"):
+        with get_db() as conn:
+            row = conn.execute("SELECT plan_expires_at FROM users WHERE id = ?", (user["id"],)).fetchone()
+            exp = (row["plan_expires_at"] if row else "") or ""
+        if exp and exp != "unlimited":
+            try:
+                if datetime.date.fromisoformat(exp[:10]) < datetime.date.today():
+                    raise HTTPException(
+                        status_code=402,
+                        detail="TRIAL_EXHAUSTED: انتهت صلاحية باقتك الحالية. يرجى تجديد الاشتراك عبر بريدي موب.",
+                    )
+            except ValueError:
+                pass
+        return
+    # Free user: enforce 3 free trials (or current scan_quota)
+    quota = int(user.get("scan_quota") or 3)
+    used = int(user.get("scans_used") or 0)
+    if used >= quota:
+        raise HTTPException(
+            status_code=402,
+            detail=f"TRIAL_EXHAUSTED: لقد استنفدت محاولاتك المجانية ({quota} محاولات). يرجى الترقية إلى إحدى باقات منصة الفاتح عبر بريدي موب للاستفادة من جميع الخصائص.",
+        )
+
+
+def increment_user_trial(user_id: int):
+    with get_db() as conn:
+        conn.execute("UPDATE users SET scans_used = scans_used + 1 WHERE id = ?", (user_id,))
+
+
+@app.get("/api/billing/info")
+def get_billing_info(user=Depends(get_current_user)):
+    with get_db() as conn:
+        urow = conn.execute(
+            "SELECT plan, scan_quota, scans_used, plan_expires_at FROM users WHERE id = ?",
+            (user["id"],),
+        ).fetchone()
+        settings = get_baridimob_settings(conn)
+        reqs = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT id, plan_key, amount_dzd, sender_rip, reference_note, receipt_filename, status, admin_note, created_at, reviewed_at
+                FROM payment_requests
+                WHERE user_id = ?
+                ORDER BY id DESC
+                LIMIT 20
+                """,
+                (user["id"],),
+            ).fetchall()
+        ]
+    plan = urow["plan"] if urow else "free"
+    quota = int(urow["scan_quota"] or 3) if urow else 3
+    used = int(urow["scans_used"] or 0) if urow else 0
+    remaining = max(0, quota - used) if plan == "free" else 999999
+    return {
+        "plan": plan,
+        "scan_quota": quota,
+        "scans_used": used,
+        "remaining_trials": remaining,
+        "plan_expires_at": (urow["plan_expires_at"] if urow else "") or "",
+        "plans": list(BILLING_PLANS.values()),
+        "baridimob": settings,
+        "my_requests": reqs,
+    }
+
+
+@app.post("/api/billing/submit-payment")
+async def submit_baridimob_payment(
+    plan_key: str = Form(...),
+    sender_rip: str = Form(""),
+    reference_note: str = Form(""),
+    receipt_file: UploadFile = File(...),
+    user=Depends(get_current_user),
+):
+    if plan_key not in BILLING_PLANS:
+        raise HTTPException(status_code=400, detail="الباقة المختارة غير صالحة")
+    plan_info = BILLING_PLANS[plan_key]
+    raw = await receipt_file.read()
+    if not raw or len(raw) > 12 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="يرجى رفع صورة أو ملف وصل تحويل صالح (أقل من 12 ميغا)")
+    ext = os.path.splitext(receipt_file.filename or "receipt.jpg")[1].lower() or ".jpg"
+    stored_name = f"receipt_{user['id']}_{uuid.uuid4().hex[:10]}{ext}"
+    stored_path = os.path.join(RECEIPTS_DIR, stored_name)
+    with open(stored_path, "wb") as f:
+        f.write(raw)
+
+    with get_db() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO payment_requests (user_id, plan_key, amount_dzd, sender_rip, reference_note, receipt_path, receipt_filename, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
+            """,
+            (
+                user["id"],
+                plan_key,
+                plan_info["price_dzd"],
+                sender_rip.strip(),
+                reference_note.strip(),
+                stored_path,
+                receipt_file.filename or stored_name,
+            ),
+        )
+        req_id = cur.lastrowid
+    return {
+        "id": req_id,
+        "status": "pending",
+        "message": "تم استلام وصل حوالة بريدي موب بنجاح! سيتم مراجعته وتفعيل باقتك من طرف الإدارة قريباً.",
+    }
+
+
+class ReviewPaymentRequest(BaseModel):
+    action: str  # "approve" | "reject"
+    admin_note: str = ""
+
+
+class BaridiMobSettingsRequest(BaseModel):
+    baridimob_rip: str
+    baridimob_ccp: str = ""
+    baridimob_holder: str
+    baridimob_phone: str = ""
+    baridimob_note: str = ""
+
+
+@app.get("/api/admin/payment-requests")
+def admin_list_payment_requests(admin=Depends(require_admin)):
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT pr.*, u.full_name, u.email, u.phone, u.school_name, u.wilaya, u.plan AS current_plan
+            FROM payment_requests pr
+            JOIN users u ON u.id = pr.user_id
+            ORDER BY CASE WHEN pr.status = 'pending' THEN 0 ELSE 1 END, pr.created_at DESC, pr.id DESC
+            LIMIT 100
+            """
+        ).fetchall()
+    return {"items": [dict(r) for r in rows]}
+
+
+@app.get("/api/admin/payment-requests/{req_id}/receipt")
+def admin_get_payment_receipt(req_id: int, token: str = "", authorization: Optional[str] = Header(default=None)):
+    # Allow either Authorization header or query token for direct <img>/<iframe> preview
+    auth_tok = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        auth_tok = authorization.split(" ", 1)[1].strip()
+    elif token:
+        auth_tok = token.strip()
+    if not auth_tok:
+        raise HTTPException(status_code=401, detail="غير مصرح")
+    try:
+        payload = jwt.decode(auth_tok, JWT_SECRET, algorithms=[JWT_ALGO])
+        uid = int(payload["sub"])
+    except Exception:
+        raise HTTPException(status_code=401, detail="رمز غير صالح")
+    with get_db() as conn:
+        u = conn.execute("SELECT role FROM users WHERE id = ?", (uid,)).fetchone()
+        if not u or u["role"] != "admin":
+            raise HTTPException(status_code=403, detail="صلاحية المدير مطلوبة")
+        pr = conn.execute("SELECT receipt_path, receipt_filename FROM payment_requests WHERE id = ?", (req_id,)).fetchone()
+    if not pr or not pr["receipt_path"] or not os.path.exists(pr["receipt_path"]):
+        raise HTTPException(status_code=404, detail="ملف الحوالة غير موجود")
+    with open(pr["receipt_path"], "rb") as f:
+        data = f.read()
+    fname = (pr["receipt_filename"] or "").lower()
+    mtype = "application/pdf" if fname.endswith(".pdf") else ("image/png" if fname.endswith(".png") else "image/jpeg")
+    return Response(content=data, media_type=mtype)
+
+
+@app.post("/api/admin/payment-requests/{req_id}/review")
+def admin_review_payment_request(
+    req_id: int,
+    req: ReviewPaymentRequest,
+    admin=Depends(require_admin),
+):
+    if req.action not in ("approve", "reject"):
+        raise HTTPException(status_code=400, detail="إجراء غير صالح")
+    with get_db() as conn:
+        pr = conn.execute("SELECT * FROM payment_requests WHERE id = ?", (req_id,)).fetchone()
+        if not pr:
+            raise HTTPException(status_code=404, detail="طلب الدفع غير موجود")
+
+        if req.action == "approve":
+            plan_key = pr["plan_key"]
+            pinfo = BILLING_PLANS.get(plan_key, BILLING_PLANS["term"])
+            if pinfo["duration_days"] > 0:
+                exp_str = (datetime.date.today() + datetime.timedelta(days=pinfo["duration_days"])).isoformat()
+            else:
+                exp_str = "unlimited"
+            conn.execute(
+                """
+                UPDATE users
+                SET plan = ?, scan_quota = ?, is_active = 1, plan_expires_at = ?
+                WHERE id = ?
+                """,
+                (plan_key, pinfo["quota"], exp_str, pr["user_id"]),
+            )
+            conn.execute(
+                """
+                UPDATE payment_requests
+                SET status = 'approved', admin_note = ?, reviewed_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (req.admin_note.strip() or f"تم تفعيل {pinfo['name']} بنجاح", req_id),
+            )
+            return {"status": "approved", "plan": plan_key, "plan_expires_at": exp_str}
+        else:
+            conn.execute(
+                """
+                UPDATE payment_requests
+                SET status = 'rejected', admin_note = ?, reviewed_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (req.admin_note.strip() or "تعذر تأكيد الحوالة — يرجى التحقق وإعادة الإرسال", req_id),
+            )
+            return {"status": "rejected"}
+
+
+@app.get("/api/admin/baridimob-settings")
+def admin_get_baridimob_settings(admin=Depends(require_admin)):
+    with get_db() as conn:
+        return get_baridimob_settings(conn)
+
+
+@app.put("/api/admin/baridimob-settings")
+def admin_update_baridimob_settings(
+    req: BaridiMobSettingsRequest,
+    admin=Depends(require_admin),
+):
+    pairs = {
+        "baridimob_rip": req.baridimob_rip.strip(),
+        "baridimob_ccp": req.baridimob_ccp.strip(),
+        "baridimob_holder": req.baridimob_holder.strip(),
+        "baridimob_phone": req.baridimob_phone.strip(),
+        "baridimob_note": req.baridimob_note.strip(),
+    }
+    with get_db() as conn:
+        for k, v in pairs.items():
+            conn.execute(
+                "INSERT INTO platform_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (k, v),
+            )
+    return {"saved": True, **pairs}
+
+
+# ---------- Serve Static Frontend on cPanel Passenger (when deployed on alfateh.iiwjhsai.org) ----------
+_CPANEL_STATIC_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "public_html", "alfateh.iiwjhsai.org")
+)
+if os.path.isdir(_CPANEL_STATIC_DIR):
+    from fastapi.staticfiles import StaticFiles
+    app.mount("/", StaticFiles(directory=_CPANEL_STATIC_DIR, html=True), name="static_frontend")
