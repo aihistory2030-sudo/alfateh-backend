@@ -60,27 +60,36 @@ USER_PUBLIC_COLS = (
 )
 
 
+OWNER_ADMIN_EMAIL = os.getenv("OWNER_ADMIN_EMAIL", "ai.history.2030@gmail.com").strip().lower()
+OWNER_ADMIN_PASSWORD = os.getenv("OWNER_ADMIN_PASSWORD", "Alfateh@2026")
+
+
 def seed_default_admin():
     with get_db() as conn:
-        exists = conn.execute(
-            "SELECT id FROM users WHERE email = ?", ("admin@alamati.dz",)
+        owner = conn.execute(
+            "SELECT id, role FROM users WHERE lower(email) = ?", (OWNER_ADMIN_EMAIL,)
         ).fetchone()
-        if not exists:
+        if not owner:
             conn.execute(
                 """
                 INSERT INTO users (full_name, email, password_hash, phone, school_name, wilaya, level, subject, role, is_active, plan, scan_quota)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'admin', 1, 'school', 9999)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'admin', 1, 'lifetime', 999999)
                 """,
                 (
-                    "المدير العام — علامتي",
-                    "admin@alamati.dz",
-                    bcrypt.hashpw(b"admin1234", bcrypt.gensalt()).decode("utf-8"),
+                    "الدكتور محمد فتحة",
+                    OWNER_ADMIN_EMAIL,
+                    bcrypt.hashpw(OWNER_ADMIN_PASSWORD.encode("utf-8"), bcrypt.gensalt()).decode("utf-8"),
                     "0550000000",
-                    "إدارة منصة علامتي",
-                    "الجزائر",
+                    "إدارة منصة الفاتح",
+                    "44 - عين الدفلى",
                     "middle",
-                    "إدارة عامة",
+                    "التاريخ والجغرافيا",
                 ),
+            )
+        elif owner["role"] != "admin":
+            conn.execute(
+                "UPDATE users SET role = 'admin', is_active = 1, plan = 'lifetime', scan_quota = 999999 WHERE id = ?",
+                (owner["id"],),
             )
 
 
@@ -325,13 +334,13 @@ def login(req: LoginRequest):
 
 @app.post("/api/auth/admin-demo")
 def admin_demo_login():
-    """One-click demo Admin login for testing the Admin Dashboard."""
+    """Owner Admin login for the platform dashboard."""
     seed_default_admin()
     with get_db() as conn:
         user = dict(
             conn.execute(
-                f"SELECT {USER_PUBLIC_COLS} FROM users WHERE email = ?",
-                ("admin@alamati.dz",),
+                f"SELECT {USER_PUBLIC_COLS} FROM users WHERE lower(email) = ?",
+                (OWNER_ADMIN_EMAIL,),
             ).fetchone()
         )
     return {"token": create_token(user["id"], user["email"]), "user": user}
@@ -2773,6 +2782,188 @@ def admin_update_baridimob_settings(
                 (k, v),
             )
     return {"saved": True, **pairs}
+
+
+# ---------- Google AdSense Settings (Owner Controlled) ----------
+class AdSenseSettingsRequest(BaseModel):
+    adsense_enabled: bool = False
+    adsense_client_id: str = ""
+    adsense_slot_top: str = ""
+    adsense_slot_bottom: str = ""
+    adsense_hide_for_pro: bool = True
+
+
+def _get_adsense_settings(conn) -> Dict[str, Any]:
+    rows = conn.execute(
+        "SELECT key, value FROM platform_settings WHERE key LIKE 'adsense_%'"
+    ).fetchall()
+    raw = {r["key"]: r["value"] for r in rows}
+    return {
+        "adsense_enabled": raw.get("adsense_enabled", "0") == "1",
+        "adsense_client_id": raw.get("adsense_client_id", ""),
+        "adsense_slot_top": raw.get("adsense_slot_top", ""),
+        "adsense_slot_bottom": raw.get("adsense_slot_bottom", ""),
+        "adsense_hide_for_pro": raw.get("adsense_hide_for_pro", "1") != "0",
+    }
+
+
+@app.get("/api/adsense-config")
+def get_public_adsense_config():
+    with get_db() as conn:
+        return _get_adsense_settings(conn)
+
+
+@app.put("/api/admin/adsense-settings")
+def admin_update_adsense_settings(
+    req: AdSenseSettingsRequest,
+    admin=Depends(require_admin),
+):
+    pairs = {
+        "adsense_enabled": "1" if req.adsense_enabled else "0",
+        "adsense_client_id": req.adsense_client_id.strip(),
+        "adsense_slot_top": req.adsense_slot_top.strip(),
+        "adsense_slot_bottom": req.adsense_slot_bottom.strip(),
+        "adsense_hide_for_pro": "1" if req.adsense_hide_for_pro else "0",
+    }
+    with get_db() as conn:
+        for k, v in pairs.items():
+            conn.execute(
+                "INSERT INTO platform_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (k, v),
+            )
+    return {
+        "saved": True,
+        "adsense_enabled": req.adsense_enabled,
+        "adsense_client_id": req.adsense_client_id.strip(),
+        "adsense_slot_top": req.adsense_slot_top.strip(),
+        "adsense_slot_bottom": req.adsense_slot_bottom.strip(),
+        "adsense_hide_for_pro": req.adsense_hide_for_pro,
+    }
+
+
+# ---------- Full Database Backup & Restore (Never Lose Member Data!) ----------
+BACKUP_TABLES = [
+    "users",
+    "platform_settings",
+    "announcements",
+    "classes",
+    "students",
+    "continuous_assessments",
+    "attendance_records",
+    "graded_papers",
+    "lesson_logs",
+    "student_term_records",
+    "generated_exams",
+    "payment_requests",
+    "scan_logs",
+]
+
+
+@app.get("/api/admin/db-backup")
+def admin_export_full_db_backup(admin=Depends(require_admin)):
+    import base64
+    from datetime import datetime
+
+    tables_dump: Dict[str, List[Dict[str, Any]]] = {}
+    counts: Dict[str, int] = {}
+    with get_db() as conn:
+        existing_tables = {
+            r["name"]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        for tbl in BACKUP_TABLES:
+            if tbl not in existing_tables:
+                continue
+            rows = conn.execute(f"SELECT * FROM {tbl}").fetchall()
+            serialized = []
+            for r in rows:
+                d = dict(r)
+                for k, v in list(d.items()):
+                    if isinstance(v, (bytes, bytearray)):
+                        d[k] = {"__b64__": base64.b64encode(bytes(v)).decode("ascii")}
+                serialized.append(d)
+            tables_dump[tbl] = serialized
+            counts[tbl] = len(serialized)
+
+    payload = {
+        "platform": "Al-Fateh Platform",
+        "backup_version": "1.0",
+        "exported_at": datetime.utcnow().isoformat() + "Z",
+        "counts": counts,
+        "tables": tables_dump,
+    }
+    stamp = datetime.utcnow().strftime("%Y-%m-%d_%H%M")
+    content = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return Response(
+        content=content,
+        media_type="application/json",
+        headers={
+            "Content-Disposition": f'attachment; filename="alfateh_full_db_backup_{stamp}.json"'
+        },
+    )
+
+
+@app.post("/api/admin/db-restore")
+async def admin_restore_full_db_backup(
+    file: UploadFile = File(...),
+    admin=Depends(require_admin),
+):
+    import base64
+
+    raw = await file.read()
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="ملف النسخة الاحتياطية غير صالح (يجب أن يكون ملف JSON من منصة الفاتح)")
+
+    tables_data = payload.get("tables")
+    if not isinstance(tables_data, dict):
+        raise HTTPException(status_code=400, detail="بنية ملف النسخة الاحتياطية غير صحيحة")
+
+    restored_counts: Dict[str, int] = {}
+    with get_db() as conn:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        existing_tables = {
+            r["name"]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        for tbl in BACKUP_TABLES:
+            rows = tables_data.get(tbl)
+            if not rows or tbl not in existing_tables or not isinstance(rows, list):
+                continue
+            valid_cols = {
+                r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()
+            }
+            inserted = 0
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                cols = [c for c in row.keys() if c in valid_cols]
+                if not cols:
+                    continue
+                vals = []
+                for c in cols:
+                    v = row[c]
+                    if isinstance(v, dict) and "__b64__" in v:
+                        v = base64.b64decode(v["__b64__"])
+                    vals.append(v)
+                placeholders = ",".join(["?"] * len(cols))
+                col_list = ",".join(cols)
+                conn.execute(
+                    f"INSERT OR REPLACE INTO {tbl} ({col_list}) VALUES ({placeholders})",
+                    vals,
+                )
+                inserted += 1
+            restored_counts[tbl] = inserted
+        conn.execute("PRAGMA foreign_keys = ON")
+
+    # Ensure owner admin stays active after restore
+    seed_default_admin()
+    return {"restored": True, "counts": restored_counts}
 
 
 # ---------- Serve Static Frontend on cPanel Passenger (when deployed on alfateh.iiwjhsai.org) ----------
