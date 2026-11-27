@@ -216,6 +216,8 @@ def init_db():
             conn.execute("ALTER TABLE classes ADD COLUMN workbook_id TEXT DEFAULT ''")
         if "sheet_name" not in cols:
             conn.execute("ALTER TABLE classes ADD COLUMN sheet_name TEXT DEFAULT ''")
+        if "original_excel_blob" not in cols:
+            conn.execute("ALTER TABLE classes ADD COLUMN original_excel_blob BLOB")
 
         ucols = [r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
         user_migrations = [

@@ -1,6 +1,8 @@
 import io
 import os
 import re
+import zipfile
+import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Tuple
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -197,54 +199,281 @@ def parse_raqmana_workbook(
     return parsed_sheets
 
 
-def export_raqmana_excel_in_place(
-    original_excel_path: str,
-    mapping: Dict[str, Any],
-    students: List[Dict[str, Any]],
-    class_info: Dict[str, Any],
+MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+
+def _col_idx_to_letter(col_idx: int) -> str:
+    return openpyxl.utils.get_column_letter(col_idx)
+
+
+def _col_letters_to_idx(letters: str) -> int:
+    idx = 0
+    for ch in letters:
+        if "A" <= ch <= "Z":
+            idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx
+
+
+def _cell_ref_col_idx(ref: str) -> int:
+    m = re.match(r"^([A-Z]+)", ref or "")
+    return _col_letters_to_idx(m.group(1)) if m else 0
+
+
+def _patch_worksheet_xml(sheet_xml_bytes: bytes, cell_updates: Dict[Tuple[int, int], Tuple[bool, Any]]) -> bytes:
+    """
+    Patches ONLY the targeted <c> cell values inside a worksheet XML while keeping
+    100% of original styles (s="..."), merged cells, protection, formulas, column widths,
+    drawings, conditional formatting, and Raqmana structure completely untouched.
+    cell_updates maps (row_index, col_index) -> (is_numeric, value).
+    """
+    if not cell_updates:
+        return sheet_xml_bytes
+
+    ET.register_namespace("", MAIN_NS)
+    ET.register_namespace("r", REL_NS)
+    ET.register_namespace("mc", "http://schemas.openxmlformats.org/markup-compatibility/2006")
+    ET.register_namespace("x14ac", "http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac")
+    ET.register_namespace("xr", "http://schemas.microsoft.com/office/spreadsheetml/2014/revision")
+    ET.register_namespace("xr2", "http://schemas.microsoft.com/office/spreadsheetml/2015/revision2")
+    ET.register_namespace("xr3", "http://schemas.microsoft.com/office/spreadsheetml/2016/revision3")
+
+    root = ET.fromstring(sheet_xml_bytes)
+    sheet_data = root.find(f"{{{MAIN_NS}}}sheetData")
+    if sheet_data is None:
+        return sheet_xml_bytes
+
+    # Group updates by row
+    by_row: Dict[int, Dict[int, Tuple[bool, Any]]] = {}
+    for (r_idx, c_idx), val_tuple in cell_updates.items():
+        by_row.setdefault(r_idx, {})[c_idx] = val_tuple
+
+    # Index existing <row> elements by row number
+    row_elems: Dict[int, ET.Element] = {}
+    for row_el in sheet_data.findall(f"{{{MAIN_NS}}}row"):
+        r_attr = row_el.get("r")
+        if r_attr and r_attr.isdigit():
+            row_elems[int(r_attr)] = row_el
+
+    for r_idx, col_updates in by_row.items():
+        row_el = row_elems.get(r_idx)
+        if row_el is None:
+            row_el = ET.Element(f"{{{MAIN_NS}}}row", {"r": str(r_idx)})
+            # Insert in sorted row order
+            inserted = False
+            for pos, existing_row in enumerate(list(sheet_data)):
+                er = existing_row.get("r")
+                if er and er.isdigit() and int(er) > r_idx:
+                    sheet_data.insert(pos, row_el)
+                    inserted = True
+                    break
+            if not inserted:
+                sheet_data.append(row_el)
+            row_elems[r_idx] = row_el
+
+        existing_cells: Dict[str, ET.Element] = {}
+        for c_el in row_el.findall(f"{{{MAIN_NS}}}c"):
+            ref = c_el.get("r")
+            if ref:
+                existing_cells[ref] = c_el
+
+        for c_idx, (is_numeric, value) in col_updates.items():
+            ref = f"{_col_idx_to_letter(c_idx)}{r_idx}"
+            c_el = existing_cells.get(ref)
+            if c_el is None:
+                c_el = ET.Element(f"{{{MAIN_NS}}}c", {"r": ref})
+                # Insert cell in sorted column order
+                inserted = False
+                for pos, ec in enumerate(list(row_el)):
+                    if _cell_ref_col_idx(ec.get("r", "")) > c_idx:
+                        row_el.insert(pos, c_el)
+                        inserted = True
+                        break
+                if not inserted:
+                    row_el.append(c_el)
+                existing_cells[ref] = c_el
+
+            # NEVER overwrite an existing Excel formula in Raqmana sheets!
+            if c_el.find(f"{{{MAIN_NS}}}f") is not None:
+                continue
+
+            # Preserve exact original cell style attribute (s="...")
+            style_attr = c_el.get("s")
+            # Remove old value children (<v>, <is>)
+            for child in list(c_el):
+                c_el.remove(child)
+
+            if is_numeric:
+                if "t" in c_el.attrib:
+                    del c_el.attrib["t"]
+                if style_attr is not None:
+                    c_el.set("s", style_attr)
+                v_el = ET.SubElement(c_el, f"{{{MAIN_NS}}}v")
+                v_el.text = str(value)
+            else:
+                c_el.set("t", "inlineStr")
+                if style_attr is not None:
+                    c_el.set("s", style_attr)
+                is_el = ET.SubElement(c_el, f"{{{MAIN_NS}}}is")
+                t_el = ET.SubElement(is_el, f"{{{MAIN_NS}}}t")
+                t_el.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                t_el.text = str(value)
+
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def patch_raqmana_xlsx_exact(
+    original_bytes: bytes,
+    sheets_payload: List[Dict[str, Any]],
 ) -> bytes:
     """
-    Opens the EXACT original Ministry Excel file if it exists, writes only the grade/remark
-    cells in place without touching formatting/formulas/headers, and returns bytes.
-    If no original file exists, generates a clean formatted Raqmana-style workbook.
+    Produces a 100% format-identical copy of the original uploaded Raqmana .xlsx file:
+    every theme, style, font, color, border, drawing, logo, protection, formula, and
+    untouched sheet is copied byte-for-byte identically, with ONLY the updated grade/remark
+    cells patched in place inside their worksheet XML.
     """
-    if original_excel_path and os.path.exists(original_excel_path) and mapping.get("columns"):
-        wb = openpyxl.load_workbook(original_excel_path)
-        sheet_name = mapping.get("sheet_name")
-        ws = wb[sheet_name] if sheet_name and sheet_name in wb.sheetnames else wb.active
-        col_map: Dict[str, int] = mapping.get("columns", {})
+    in_buf = io.BytesIO(original_bytes)
+    with zipfile.ZipFile(in_buf, "r") as zin:
+        wb_xml = ET.fromstring(zin.read("xl/workbook.xml"))
+        rels_xml = ET.fromstring(zin.read("xl/_rels/workbook.xml.rels"))
 
-        for st in students:
-            r = st["row_index"]
-            has_test2 = bool(class_info.get("has_test2", 1))
+        rid_to_target: Dict[str, str] = {}
+        for rel in rels_xml.findall(f"{{{PKG_REL_NS}}}Relationship"):
+            rid = rel.get("Id", "")
+            target = rel.get("Target", "").lstrip("/")
+            if not target.startswith("xl/"):
+                target = "xl/" + target
+            rid_to_target[rid] = target
+
+        sheet_name_to_zip_path: Dict[str, str] = {}
+        first_sheet_path: Optional[str] = None
+        sheets_el = wb_xml.find(f"{{{MAIN_NS}}}sheets")
+        if sheets_el is not None:
+            for sh in sheets_el.findall(f"{{{MAIN_NS}}}sheet"):
+                s_name = sh.get("name", "")
+                rid = sh.get(f"{{{REL_NS}}}id", "")
+                zp = rid_to_target.get(rid)
+                if zp:
+                    sheet_name_to_zip_path[s_name] = zp
+                    if first_sheet_path is None:
+                        first_sheet_path = zp
+
+        # Build per-zip-path cell updates map
+        updates_by_zip_path: Dict[str, Dict[Tuple[int, int], Tuple[bool, Any]]] = {}
+        for item in sheets_payload:
+            mapping = item.get("mapping") or {}
+            col_map: Dict[str, int] = mapping.get("columns", {})
+            if not col_map:
+                continue
+            sheet_name = mapping.get("sheet_name") or item.get("sheet_name")
+            zp = sheet_name_to_zip_path.get(sheet_name) if sheet_name else first_sheet_path
+            if not zp or zp not in zin.namelist():
+                continue
+
+            max_grade = item.get("max_grade", 20.0)
+            has_test2 = bool(item.get("has_test2", 1))
             fields = (
                 ("eval_grade", "test1_grade", "test2_grade", "exam_grade", "remark")
                 if has_test2
                 else ("eval_grade", "test1_grade", "exam_grade", "remark")
             )
-            for field in fields:
-                col_idx = col_map.get(field)
-                if not col_idx:
-                    continue
-                cell = ws.cell(row=r, column=col_idx)
-                # Never overwrite an existing Excel formula in Raqmana sheets
-                if isinstance(cell.value, str) and cell.value.strip().startswith("="):
-                    continue
-                val = st.get(field, "")
-                if val is None or str(val).strip() == "":
-                    continue
-                if field != "remark":
-                    num, norm_str = parse_grade_value(val, class_info.get("max_grade", 20.0))
-                    cell.value = num if num is not None else (norm_str or cell.value)
-                else:
-                    cell.value = str(val).strip()
+            cell_map = updates_by_zip_path.setdefault(zp, {})
+            for st in item.get("students", []):
+                r = st["row_index"]
+                for field in fields:
+                    col_idx = col_map.get(field)
+                    if not col_idx:
+                        continue
+                    val = st.get(field, "")
+                    if val is None or str(val).strip() == "":
+                        continue
+                    if field != "remark":
+                        num, norm_str = parse_grade_value(val, max_grade)
+                        if num is not None:
+                            cell_map[(r, col_idx)] = (True, num)
+                        elif norm_str:
+                            cell_map[(r, col_idx)] = (False, norm_str)
+                    else:
+                        cell_map[(r, col_idx)] = (False, str(val).strip())
 
-        buf = io.BytesIO()
-        wb.save(buf)
-        wb.close()
-        return buf.getvalue()
+        out_buf = io.BytesIO()
+        with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for info in zin.infolist():
+                raw = zin.read(info.filename)
+                if info.filename in updates_by_zip_path and updates_by_zip_path[info.filename]:
+                    raw = _patch_worksheet_xml(raw, updates_by_zip_path[info.filename])
+                zout.writestr(info, raw)
+        return out_buf.getvalue()
 
-    # Fallback: build a clean Algerian Raqmana-style Excel sheet
+
+def _load_original_bytes(original_excel_path: str, original_excel_bytes: Optional[bytes]) -> Optional[bytes]:
+    if original_excel_bytes and len(original_excel_bytes) > 0:
+        return bytes(original_excel_bytes)
+    if original_excel_path and os.path.exists(original_excel_path):
+        with open(original_excel_path, "rb") as f:
+            return f.read()
+    return None
+
+
+def export_raqmana_excel_in_place(
+    original_excel_path: str,
+    mapping: Dict[str, Any],
+    students: List[Dict[str, Any]],
+    class_info: Dict[str, Any],
+    original_excel_bytes: Optional[bytes] = None,
+) -> bytes:
+    """
+    Opens the EXACT original Ministry Excel file (from DB blob or disk) and patches ONLY
+    the grade/remark cells in place via exact OOXML ZIP patching without touching any
+    formatting, themes, logos, protection, formulas, or headers.
+    """
+    raw_bytes = _load_original_bytes(original_excel_path, original_excel_bytes)
+    if raw_bytes and mapping.get("columns"):
+        payload = [{
+            "sheet_name": mapping.get("sheet_name") or class_info.get("sheet_name"),
+            "max_grade": class_info.get("max_grade", 20.0),
+            "has_test2": class_info.get("has_test2", 1),
+            "mapping": mapping,
+            "students": students,
+        }]
+        try:
+            return patch_raqmana_xlsx_exact(raw_bytes, payload)
+        except Exception:
+            # Safe fallback to openpyxl in-place if XML has unusual non-standard structure
+            wb = openpyxl.load_workbook(io.BytesIO(raw_bytes))
+            sheet_name = mapping.get("sheet_name")
+            ws = wb[sheet_name] if sheet_name and sheet_name in wb.sheetnames else wb.active
+            col_map: Dict[str, int] = mapping.get("columns", {})
+            for st in students:
+                r = st["row_index"]
+                has_test2 = bool(class_info.get("has_test2", 1))
+                fields = (
+                    ("eval_grade", "test1_grade", "test2_grade", "exam_grade", "remark")
+                    if has_test2
+                    else ("eval_grade", "test1_grade", "exam_grade", "remark")
+                )
+                for field in fields:
+                    col_idx = col_map.get(field)
+                    if not col_idx:
+                        continue
+                    cell = ws.cell(row=r, column=col_idx)
+                    if isinstance(cell.value, str) and cell.value.strip().startswith("="):
+                        continue
+                    val = st.get(field, "")
+                    if val is None or str(val).strip() == "":
+                        continue
+                    if field != "remark":
+                        num, norm_str = parse_grade_value(val, class_info.get("max_grade", 20.0))
+                        cell.value = num if num is not None else (norm_str or cell.value)
+                    else:
+                        cell.value = str(val).strip()
+            buf = io.BytesIO()
+            wb.save(buf)
+            wb.close()
+            return buf.getvalue()
+
+    # Fallback ONLY when class was created manually without uploading an Excel file
     return build_sample_raqmana_excel(
         level=class_info.get("level", "middle"),
         class_name=class_info.get("name", "1 متوسط 1"),
@@ -397,50 +626,55 @@ def build_sample_raqmana_excel(
 def export_raqmana_workbook_in_place(
     original_excel_path: str,
     sheets_payload: List[Dict[str, Any]],
+    original_excel_bytes: Optional[bytes] = None,
 ) -> bytes:
     """
     Updates ALL sheets in a multi-sheet Algerian Raqmana Excel workbook in place
+    via exact OOXML ZIP patching (100% identical format/styles/themes/formulas/protection)
     and returns the complete .xlsx bytes.
     """
-    if original_excel_path and os.path.exists(original_excel_path):
-        wb = openpyxl.load_workbook(original_excel_path)
-        for item in sheets_payload:
-            mapping = item.get("mapping") or {}
-            col_map: Dict[str, int] = mapping.get("columns", {})
-            if not col_map:
-                continue
-            sheet_name = mapping.get("sheet_name") or item.get("sheet_name")
-            ws = wb[sheet_name] if sheet_name and sheet_name in wb.sheetnames else wb.active
-            max_grade = item.get("max_grade", 20.0)
-            has_test2 = bool(item.get("has_test2", 1))
-            fields = (
-                ("eval_grade", "test1_grade", "test2_grade", "exam_grade", "remark")
-                if has_test2
-                else ("eval_grade", "test1_grade", "exam_grade", "remark")
-            )
-            for st in item.get("students", []):
-                r = st["row_index"]
-                for field in fields:
-                    col_idx = col_map.get(field)
-                    if not col_idx:
-                        continue
-                    cell = ws.cell(row=r, column=col_idx)
-                    # Preserve any original Raqmana formula untouched
-                    if isinstance(cell.value, str) and cell.value.strip().startswith("="):
-                        continue
-                    val = st.get(field, "")
-                    if val is None or str(val).strip() == "":
-                        continue
-                    if field != "remark":
-                        num, norm_str = parse_grade_value(val, max_grade)
-                        cell.value = num if num is not None else (norm_str or cell.value)
-                    else:
-                        cell.value = str(val).strip()
+    raw_bytes = _load_original_bytes(original_excel_path, original_excel_bytes)
+    if raw_bytes:
+        try:
+            return patch_raqmana_xlsx_exact(raw_bytes, sheets_payload)
+        except Exception:
+            wb = openpyxl.load_workbook(io.BytesIO(raw_bytes))
+            for item in sheets_payload:
+                mapping = item.get("mapping") or {}
+                col_map: Dict[str, int] = mapping.get("columns", {})
+                if not col_map:
+                    continue
+                sheet_name = mapping.get("sheet_name") or item.get("sheet_name")
+                ws = wb[sheet_name] if sheet_name and sheet_name in wb.sheetnames else wb.active
+                max_grade = item.get("max_grade", 20.0)
+                has_test2 = bool(item.get("has_test2", 1))
+                fields = (
+                    ("eval_grade", "test1_grade", "test2_grade", "exam_grade", "remark")
+                    if has_test2
+                    else ("eval_grade", "test1_grade", "exam_grade", "remark")
+                )
+                for st in item.get("students", []):
+                    r = st["row_index"]
+                    for field in fields:
+                        col_idx = col_map.get(field)
+                        if not col_idx:
+                            continue
+                        cell = ws.cell(row=r, column=col_idx)
+                        if isinstance(cell.value, str) and cell.value.strip().startswith("="):
+                            continue
+                        val = st.get(field, "")
+                        if val is None or str(val).strip() == "":
+                            continue
+                        if field != "remark":
+                            num, norm_str = parse_grade_value(val, max_grade)
+                            cell.value = num if num is not None else (norm_str or cell.value)
+                        else:
+                            cell.value = str(val).strip()
 
-        buf = io.BytesIO()
-        wb.save(buf)
-        wb.close()
-        return buf.getvalue()
+            buf = io.BytesIO()
+            wb.save(buf)
+            wb.close()
+            return buf.getvalue()
 
     # Fallback if original file missing: build a fresh multi-sheet workbook
     if sheets_payload:

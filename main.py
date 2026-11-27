@@ -719,8 +719,8 @@ async def import_class_excel(
 
             cur = conn.execute(
                 """
-                INSERT INTO classes (user_id, name, subject, level, max_grade, has_test2, term, original_filename, stored_excel_path, workbook_id, sheet_name, excel_mapping_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO classes (user_id, name, subject, level, max_grade, has_test2, term, original_filename, stored_excel_path, workbook_id, sheet_name, excel_mapping_json, original_excel_blob)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     user["id"],
@@ -735,6 +735,7 @@ async def import_class_excel(
                     workbook_id,
                     sheet_title,
                     json.dumps(sheet["mapping"], ensure_ascii=False),
+                    content,
                 ),
             )
             class_id = cur.lastrowid
@@ -948,8 +949,8 @@ def create_sample_workbook(
         for sheet in parsed_sheets:
             cur = conn.execute(
                 """
-                INSERT INTO classes (user_id, name, subject, level, max_grade, has_test2, term, original_filename, stored_excel_path, workbook_id, sheet_name, excel_mapping_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO classes (user_id, name, subject, level, max_grade, has_test2, term, original_filename, stored_excel_path, workbook_id, sheet_name, excel_mapping_json, original_excel_blob)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     user["id"],
@@ -964,6 +965,7 @@ def create_sample_workbook(
                     workbook_id,
                     sheet["sheet_name"],
                     json.dumps(sheet["mapping"], ensure_ascii=False),
+                    wb_bytes,
                 ),
             )
             class_id = cur.lastrowid
@@ -1012,6 +1014,7 @@ def export_workbook_excel(workbook_id: str, user=Depends(get_current_user)):
 
         sheets_payload = []
         original_path = classes[0]["stored_excel_path"]
+        original_blob = next((c["original_excel_blob"] for c in classes if c["original_excel_blob"]), None)
         out_name = classes[0]["original_filename"] or "raqmana_full.xlsx"
 
         for cls in classes:
@@ -1033,13 +1036,19 @@ def export_workbook_excel(workbook_id: str, user=Depends(get_current_user)):
                 "students": sts,
             })
 
-    excel_bytes = export_raqmana_workbook_in_place(original_path, sheets_payload)
-    if not out_name.endswith(".xlsx"):
+    from urllib.parse import quote
+    excel_bytes = export_raqmana_workbook_in_place(
+        original_path, sheets_payload, original_excel_bytes=original_blob
+    )
+    if not out_name.lower().endswith(".xlsx"):
         out_name += ".xlsx"
+    encoded_name = quote(out_name)
     return Response(
         content=excel_bytes,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="filled_full_{out_name}"'},
+        headers={
+            "Content-Disposition": f"attachment; filename=\"raqmana.xlsx\"; filename*=UTF-8''{encoded_name}"
+        },
     )
 
 
@@ -1437,6 +1446,7 @@ def export_class_excel(class_id: int, user=Depends(get_current_user)):
         cls_dict = dict(cls)
         wb_id = (cls_dict.get("workbook_id") or "").strip()
         original_path = cls_dict.get("stored_excel_path", "")
+        original_blob = cls_dict.get("original_excel_blob")
         out_name = cls_dict.get("original_filename") or f"raqmana_{class_id}.xlsx"
         if not out_name.lower().endswith(".xlsx"):
             out_name += ".xlsx"
@@ -1448,6 +1458,8 @@ def export_class_excel(class_id: int, user=Depends(get_current_user)):
                 "SELECT * FROM classes WHERE workbook_id = ? AND user_id = ? ORDER BY id ASC",
                 (wb_id, user["id"]),
             ).fetchall()
+            if not original_blob:
+                original_blob = next((sc["original_excel_blob"] for sc in sibling_classes if sc["original_excel_blob"]), None)
             sheets_payload = []
             for sc in sibling_classes:
                 sts = [
@@ -1467,7 +1479,9 @@ def export_class_excel(class_id: int, user=Depends(get_current_user)):
                     "mapping": json.loads(sc["excel_mapping_json"] or "{}"),
                     "students": sts,
                 })
-            excel_bytes = export_raqmana_workbook_in_place(original_path, sheets_payload)
+            excel_bytes = export_raqmana_workbook_in_place(
+                original_path, sheets_payload, original_excel_bytes=original_blob
+            )
         else:
             students = [
                 dict(s)
@@ -1481,6 +1495,7 @@ def export_class_excel(class_id: int, user=Depends(get_current_user)):
                 mapping=mapping,
                 students=students,
                 class_info=cls_dict,
+                original_excel_bytes=original_blob,
             )
 
     encoded_name = quote(out_name)
