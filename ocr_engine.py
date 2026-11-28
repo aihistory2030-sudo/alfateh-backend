@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 from PIL import Image, ImageEnhance, ImageOps
 from remarks_engine import parse_grade_value
+from ai_router import generate_vision_json, has_any_ai_key
 
 
 def preprocess_image(image_bytes: bytes, high_detail: bool = False) -> bytes:
@@ -44,16 +45,13 @@ async def scan_grade_sheet(
     Uses Google Gemini Vision API when GEMINI_API_KEY is available.
     Falls back to a realistic interactive Demo OCR simulator when no API key is configured.
     """
-    env_key = os.getenv("GEMINI_API_KEY", "").strip()
-    header_key = (api_key_override or "").strip()
-    api_key = env_key or header_key
     processed_bytes = preprocess_image(image_bytes)
 
-    if not api_key:
+    if not has_any_ai_key(api_key_override, vision_required=True):
         return _simulate_demo_ocr(students, target_column, max_grade, level, has_test2)
 
     return await _call_gemini_vision(
-        processed_bytes, students, target_column, max_grade, level, has_test2, api_key
+        processed_bytes, students, target_column, max_grade, level, has_test2, api_key_override or ""
     )
 
 
@@ -134,61 +132,13 @@ async def _call_gemini_vision(
   ]
 }}"""
 
-    candidate_models = [
-        "gemini-flash-latest",
-        "gemini-3-flash-preview",
-        "gemini-3.1-flash-lite",
-        "gemini-flash-lite-latest",
+    parts = [
+        {"text": prompt},
+        {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}},
     ]
-    payload = {
-        "contents": [
-            {
-                "role": "user",
-                "parts": [
-                    {"text": prompt},
-                    {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}},
-                ],
-            }
-        ],
-        "generationConfig": {
-            "temperature": 0.1,
-            "responseMimeType": "application/json",
-        },
-    }
-
-    data = None
-    last_err = ""
-    async with httpx.AsyncClient(timeout=45.0) as client:
-        for model_name in candidate_models:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
-            try:
-                resp = await client.post(url, json=payload)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    break
-                if resp.status_code in (404, 429, 500, 503):
-                    try:
-                        last_err = resp.json().get("error", {}).get("message", f"HTTP {resp.status_code}")
-                    except Exception:
-                        last_err = f"HTTP {resp.status_code}"
-                    continue
-                detail_msg = ""
-                try:
-                    detail_msg = resp.json().get("error", {}).get("message", "")
-                except Exception:
-                    detail_msg = resp.text[:200]
-                raise RuntimeError(
-                    f"رفض خادم Gemini الطلب (كود {resp.status_code}): {detail_msg or 'تأكد من صلاحية المفتاح'}"
-                )
-            except httpx.TimeoutException:
-                last_err = f"انتهت مهلة الانتظار للنموذج {model_name}"
-                continue
-
-    if not data:
-        raise RuntimeError(f"جميع نماذج Gemini مشغولة حالياً: {last_err}")
-
-    text = data["candidates"][0]["content"]["parts"][0]["text"]
-    parsed = json.loads(text)
+    parsed, _provider_used = await generate_vision_json(
+        parts, temperature=0.1, gemini_override=api_key, timeout=60.0
+    )
     raw_results = parsed.get("results", [])
 
     by_id = {r["student_id"]: r for r in raw_results if "student_id" in r}

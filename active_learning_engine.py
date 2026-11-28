@@ -2,6 +2,7 @@ import json
 import os
 from typing import Any, Dict, List, Optional
 import httpx
+from ai_router import generate_text_json, has_any_ai_key
 
 GEMINI_MODELS = [
     "gemini-flash-latest",
@@ -398,7 +399,7 @@ async def generate_active_learning_strategies(
     header_key = (api_key_override or "").strip()
     api_key = env_key or header_key
 
-    if not api_key:
+    if not has_any_ai_key(api_key_override, vision_required=False):
         return _build_fallback_strategies(
             education_level, grade_year, subject, lesson_element, target_product, duration_minutes
         )
@@ -455,44 +456,29 @@ async def generate_active_learning_strategies(
   ]
 }}"""
 
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.6,
-            "responseMimeType": "application/json",
-        },
-    }
-
     last_err = ""
-    async with httpx.AsyncClient(timeout=90.0) as client:
-        for model in GEMINI_MODELS:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-            try:
-                resp = await client.post(url, json=payload)
-                if resp.status_code != 200:
-                    last_err = f"{model}: {resp.status_code}"
-                    continue
-                data = resp.json()
-                raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-                parsed = _extract_json(raw_text)
-                strategies = parsed.get("strategies") or []
-                if len(strategies) >= 3:
-                    return {
-                        "mode": "gemini_ai",
-                        "meta": {
-                            "education_level": education_level,
-                            "level_label": level_label,
-                            "grade_year": grade_year,
-                            "subject": subject,
-                            "lesson_element": lesson_element,
-                            "target_product": target_product,
-                            "duration_minutes": duration_minutes,
-                        },
-                        "strategies": strategies[:5],
-                    }
-            except Exception as e:
-                last_err = str(e)
-                continue
+    try:
+        parsed, provider_used = await generate_text_json(
+            prompt, temperature=0.6, gemini_override=api_key, timeout=90.0
+        )
+        strategies = parsed.get("strategies") or []
+        if len(strategies) >= 3:
+            return {
+                "mode": "gemini_ai",
+                "ai_provider": provider_used,
+                "meta": {
+                    "education_level": education_level,
+                    "level_label": level_label,
+                    "grade_year": grade_year,
+                    "subject": subject,
+                    "lesson_element": lesson_element,
+                    "target_product": target_product,
+                    "duration_minutes": duration_minutes,
+                },
+                "strategies": strategies[:5],
+            }
+    except Exception as e:
+        last_err = str(e)
 
     fb = _build_fallback_strategies(
         education_level, grade_year, subject, lesson_element, target_product, duration_minutes

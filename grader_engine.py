@@ -9,6 +9,7 @@ import docx
 import httpx
 from pypdf import PdfReader
 from ocr_engine import preprocess_image
+from ai_router import generate_text_json, generate_vision_json, has_any_ai_key
 
 
 def _normalize_arabic_digits(text: str) -> str:
@@ -411,7 +412,7 @@ async def evaluate_student_paper(
     # If the teacher explicitly confirmed & adjusted the rubric in Step 1, ALWAYS use it!
     active_sections = confirmed_sections if (confirmed_sections and len(confirmed_sections) > 0) else parsed_sections
 
-    if not api_key:
+    if not has_any_ai_key(api_key_override, vision_required=True):
         res = _simulate_demo_grading(
             max_grade=effective_max,
             subject_name=effective_subject,
@@ -520,54 +521,11 @@ async def evaluate_student_paper(
             )
         )
 
-    candidate_models = [
-        "gemini-flash-latest",
-        "gemini-3-flash-preview",
-        "gemini-3.1-flash-lite",
-        "gemini-flash-lite-latest",
-    ]
-    payload = {
-        "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": {
-            "temperature": 0.15,
-            "responseMimeType": "application/json",
-        },
-    }
-
-    data = None
-    last_err = ""
-    async with httpx.AsyncClient(timeout=75.0) as client:
-        for model_name in candidate_models:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
-            try:
-                resp = await client.post(url, json=payload)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    break
-                if resp.status_code in (404, 429, 500, 503):
-                    try:
-                        last_err = resp.json().get("error", {}).get("message", f"HTTP {resp.status_code}")
-                    except Exception:
-                        last_err = f"HTTP {resp.status_code}"
-                    continue
-                detail_msg = ""
-                try:
-                    detail_msg = resp.json().get("error", {}).get("message", "")
-                except Exception:
-                    detail_msg = resp.text[:200]
-                raise RuntimeError(
-                    f"رفض خادم Gemini الطلب (كود {resp.status_code}): {detail_msg or 'تأكد من صلاحية المفتاح'}"
-                )
-            except httpx.TimeoutException:
-                last_err = f"انتهت مهلة الانتظار للنموذج {model_name}"
-                continue
-
-    if not data:
-        raise RuntimeError(f"جميع نماذج Gemini مشغولة حالياً: {last_err}")
-
-    text = data["candidates"][0]["content"]["parts"][0]["text"]
-    parsed = json.loads(text)
+    parsed, provider_used = await generate_vision_json(
+        parts, temperature=0.15, gemini_override=api_key, timeout=80.0
+    )
     parsed["mode"] = "gemini_ai"
+    parsed["ai_provider"] = provider_used
     parsed["pages_count"] = len(student_papers)
     if "breakdown" in parsed and not parsed.get("sections"):
         parsed["sections"] = [{
@@ -885,7 +843,7 @@ async def regrade_single_answer(
     env_key = os.getenv("GEMINI_API_KEY", "").strip()
     api_key = env_key or (api_key_override or "").strip()
 
-    if not api_key:
+    if not has_any_ai_key(api_key_override, vision_required=False):
         # Clean fallback
         score = round((max_points * 0.75) * 4) / 4.0
         return {
@@ -908,34 +866,9 @@ async def regrade_single_answer(
   "justification": "تبرير دقيق ومختصر لسبب منح هذه العلامة."
 }}"""
 
-    candidate_models = [
-        "gemini-flash-latest",
-        "gemini-3-flash-preview",
-        "gemini-3.1-flash-lite",
-        "gemini-flash-lite-latest",
-    ]
-    payload = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
-    }
-    data = None
-    async with httpx.AsyncClient(timeout=35.0) as client:
-        for m in candidate_models:
-            try:
-                r = await client.post(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={api_key}",
-                    json=payload,
-                )
-                if r.status_code == 200:
-                    data = r.json()
-                    break
-            except httpx.TimeoutException:
-                continue
-
-    if not data:
-        raise RuntimeError("تعذر الاتصال بـ Gemini لإعادة التصحيح حالياً، حاول مرة أخرى.")
-
-    parsed = json.loads(data["candidates"][0]["content"]["parts"][0]["text"])
+    parsed, _provider_used = await generate_text_json(
+        prompt, temperature=0.1, gemini_override=api_key, timeout=40.0
+    )
     pts = float(parsed.get("awarded_points", 0.0))
     pts = round(max(0.0, min(max_points, pts)) * 4) / 4.0
     return {

@@ -296,10 +296,14 @@ class BulkColumnActionRequest(BaseModel):
 # ---------- Health ----------
 @app.get("/api/health")
 def health():
+    from ai_router import get_configured_providers, has_any_ai_key
+    ai_info = get_configured_providers()
     return {
         "status": "ok",
         "service": "Alamati Algeria API",
-        "ai_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+        "ai_configured": has_any_ai_key(),
+        "ai_providers": ai_info["active_list"],
+        "ai_provider_count": ai_info["active_count"],
     }
 
 

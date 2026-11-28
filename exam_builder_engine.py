@@ -9,6 +9,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
+from ai_router import generate_text_json, has_any_ai_key
 
 GEMINI_MODELS = [
     "gemini-flash-latest",
@@ -247,7 +248,7 @@ async def generate_bem_exam(
     header_key = (api_key_override or "").strip()
     api_key = env_key or header_key
 
-    if not api_key:
+    if not has_any_ai_key(api_key_override, vision_required=False):
         return _build_fallback_bem_exam(subject, grade_year, exam_type, term, topic, duration)
 
     prompt = f"""أنت أستاذ مكون ومفتش في وزارة التربية الوطنية الجزائرية ومُعدّ مواضيع امتحان شهادة التعليم المتوسط (BEM — الديوان الوطني للامتحانات والمسابقات ONEC).
@@ -354,35 +355,17 @@ async def generate_bem_exam(
   ]
 }}"""
 
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.4,
-            "responseMimeType": "application/json",
-        },
-    }
-
     last_err = ""
-    async with httpx.AsyncClient(timeout=90.0) as client:
-        for model in GEMINI_MODELS:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-            try:
-                resp = await client.post(url, json=payload)
-                if resp.status_code in (404, 429, 500, 503):
-                    last_err = f"{model}: {resp.status_code}"
-                    continue
-                if resp.status_code != 200:
-                    last_err = f"{model}: {resp.status_code}"
-                    continue
-                data = resp.json()
-                raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-                parsed = _extract_json(raw_text)
-                parsed["mode"] = "gemini_ai"
-                parsed["rubric_plain_text"] = build_rubric_plain_text(parsed)
-                return parsed
-            except Exception as e:
-                last_err = str(e)
-                continue
+    try:
+        parsed, provider_used = await generate_text_json(
+            prompt, temperature=0.4, gemini_override=api_key, timeout=90.0
+        )
+        parsed["mode"] = "gemini_ai"
+        parsed["ai_provider"] = provider_used
+        parsed["rubric_plain_text"] = build_rubric_plain_text(parsed)
+        return parsed
+    except Exception as e:
+        last_err = str(e)
 
     fb = _build_fallback_bem_exam(subject, grade_year, exam_type, term, topic, duration)
     fb["fallback_reason"] = last_err
