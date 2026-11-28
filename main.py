@@ -1426,6 +1426,60 @@ async def scan_sheet(
     return scan_result
 
 
+@app.post("/api/ai/scan-sheet-stateless")
+async def scan_sheet_stateless(
+    image: UploadFile = File(...),
+    students_json: str = Form(...),
+    target_column: str = Form("all"),
+    max_grade: float = Form(20.0),
+    level: str = Form("middle"),
+    has_test2: bool = Form(True),
+    x_gemini_key: Optional[str] = Header(default=None),
+    user=Depends(get_current_user),
+):
+    """
+    100% Privacy-First Stateless AI Grade Sheet Scanner:
+    Processes the photographed sheet in RAM only and returns extracted grades JSON.
+    Stores ZERO student lists, ZERO grades, and ZERO images on the server!
+    """
+    if target_column not in ("all", "eval_grade", "test1_grade", "test2_grade", "exam_grade"):
+        raise HTTPException(status_code=400, detail="عمود النقاط غير صالح")
+
+    if user["scans_used"] >= user["scan_quota"] and user["role"] != "admin":
+        raise HTTPException(
+            status_code=403,
+            detail=f"TRIAL_EXHAUSTED: لقد استنفدت رصيدك ({user['scan_quota']} عملية). يرجى الترقية عبر بريدي موب.",
+        )
+
+    try:
+        students = json.loads(students_json)
+        if not isinstance(students, list):
+            raise ValueError("invalid students list")
+    except Exception:
+        raise HTTPException(status_code=400, detail="قائمة التلاميذ غير صالحة")
+
+    img_bytes = await image.read()
+    try:
+        scan_result = await scan_grade_sheet(
+            image_bytes=img_bytes,
+            students=students,
+            target_column=target_column,
+            max_grade=max_grade,
+            level=level,
+            has_test2=has_test2,
+            api_key_override=x_gemini_key,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"خطأ أثناء تحليل الصورة: {str(e)}")
+
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE users SET scans_used = scans_used + 1 WHERE id = ?", (user["id"],)
+        )
+
+    return scan_result
+
+
 # ---------- Safe In-Place Excel Export (100% Original Raqmana Preservation for ALL Sheets) ----------
 class UpdateStudentInfoRequest(BaseModel):
     last_name: str
