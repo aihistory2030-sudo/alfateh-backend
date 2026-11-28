@@ -362,6 +362,38 @@ def get_referral_info(user=Depends(get_current_user)):
     }
 
 
+@app.get("/api/tts/arabic-male")
+async def tts_arabic_male(text: str):
+    """
+    Generates a natural, non-robotic human Arabic MALE voice MP3 using Microsoft Edge Neural TTS
+    (Algerian Male 'ar-DZ-IsmaelNeural' with Saudi Male 'ar-SA-HamedNeural' fallback).
+    """
+    phrase = (text or "").strip()[:300]
+    if not phrase:
+        raise HTTPException(status_code=400, detail="النص فارغ")
+    try:
+        import edge_tts
+    except Exception:
+        raise HTTPException(status_code=503, detail="edge-tts غير مثبت")
+
+    for voice in ("ar-DZ-IsmaelNeural", "ar-SA-HamedNeural", "ar-EG-ShakirNeural"):
+        try:
+            communicate = edge_tts.Communicate(phrase, voice=voice, rate="-4%", pitch="-2Hz")
+            chunks = bytearray()
+            async for chunk in communicate.stream():
+                if chunk.get("type") == "audio":
+                    chunks.extend(chunk["data"])
+            if len(chunks) > 500:
+                return Response(
+                    content=bytes(chunks),
+                    media_type="audio/mpeg",
+                    headers={"Cache-Control": "public, max-age=86400"},
+                )
+        except Exception:
+            continue
+    raise HTTPException(status_code=503, detail="تعذر توليد الصوت العربي حالياً")
+
+
 # ---------- Auth Routes ----------
 @app.post("/api/auth/register")
 def register(req: RegisterRequest):
