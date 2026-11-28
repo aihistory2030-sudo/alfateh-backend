@@ -57,6 +57,8 @@ def get_configured_providers(gemini_override: Optional[str] = None) -> Dict[str,
         "cerebras": bool(os.getenv("CEREBRAS_API_KEY", "").strip()),
         "groq": bool(os.getenv("GROQ_API_KEY", "").strip()),
         "nvidia": bool(os.getenv("NVIDIA_API_KEY", "").strip()),
+        "zai": bool(os.getenv("ZAI_API_KEY", "").strip()),
+        "siliconflow": bool(os.getenv("SILICONFLOW_API_KEY", "").strip()),
         "mistral": bool(os.getenv("MISTRAL_API_KEY", "").strip()),
         "openrouter": bool(os.getenv("OPENROUTER_API_KEY", "").strip()),
         "sambanova": bool(os.getenv("SAMBANOVA_API_KEY", "").strip()),
@@ -74,6 +76,10 @@ def has_any_ai_key(gemini_override: Optional[str] = None, vision_required: bool 
     if os.getenv("MISTRAL_API_KEY", "").strip():
         return True
     if os.getenv("NVIDIA_API_KEY", "").strip():
+        return True
+    if os.getenv("ZAI_API_KEY", "").strip():
+        return True
+    if os.getenv("SILICONFLOW_API_KEY", "").strip():
         return True
     if os.getenv("OPENROUTER_API_KEY", "").strip():
         return True
@@ -184,46 +190,52 @@ async def _call_openai_compat(
     use_json_format: bool = True,
 ) -> Tuple[Optional[str], str, str]:
     last_err = ""
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    if extra_headers:
-        headers.update(extra_headers)
+    # Support multiple comma-separated API keys for automatic quota pooling & failover!
+    key_list = [k.strip() for k in (api_key or "").split(",") if k.strip()]
+    if not key_list:
+        return None, "", f"{provider_name}: no key"
 
-    for model in models:
-        tag = f"{provider_name}:{model}"
-        if _is_cooled_down(tag):
-            continue
-        body: Dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
+    for k_idx, single_key in enumerate(key_list):
+        headers = {
+            "Authorization": f"Bearer {single_key}",
+            "Content-Type": "application/json",
         }
-        if use_json_format:
-            body["response_format"] = {"type": "json_object"}
-        try:
-            resp = await client.post(url, headers=headers, json=body)
-            # Retry once without response_format if provider rejects json_object on vision models
-            if resp.status_code == 400 and use_json_format:
-                body.pop("response_format", None)
-                resp = await client.post(url, headers=headers, json=body)
-            if resp.status_code == 200:
-                data = resp.json()
-                text = data["choices"][0]["message"]["content"]
-                if isinstance(text, list):
-                    text = "".join(
-                        seg.get("text", "") for seg in text if isinstance(seg, dict)
-                    )
-                if text and text.strip():
-                    return text, f"{provider_name}:{model}", ""
-            if resp.status_code in (429, 503):
-                _mark_cooldown(tag, 60.0)
-                last_err = f"{provider_name}/{model}: HTTP {resp.status_code}"
+        if extra_headers:
+            headers.update(extra_headers)
+
+        for model in models:
+            tag = f"{provider_name}:{k_idx}:{model}"
+            if _is_cooled_down(tag):
                 continue
-            last_err = f"{provider_name}/{model}: HTTP {resp.status_code}"
-        except Exception as e:
-            last_err = f"{provider_name}/{model}: {e}"
+            body: Dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+            }
+            if use_json_format:
+                body["response_format"] = {"type": "json_object"}
+            try:
+                resp = await client.post(url, headers=headers, json=body)
+                # Retry once without response_format if provider rejects json_object on vision models
+                if resp.status_code == 400 and use_json_format:
+                    body.pop("response_format", None)
+                    resp = await client.post(url, headers=headers, json=body)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    text = data["choices"][0]["message"]["content"]
+                    if isinstance(text, list):
+                        text = "".join(
+                            seg.get("text", "") for seg in text if isinstance(seg, dict)
+                        )
+                    if text and text.strip():
+                        return text, f"{provider_name}:{model}", ""
+                if resp.status_code in (429, 503):
+                    _mark_cooldown(tag, 60.0)
+                    last_err = f"{provider_name}/{model}: HTTP {resp.status_code}"
+                    continue
+                last_err = f"{provider_name}/{model}: HTTP {resp.status_code}"
+            except Exception as e:
+                last_err = f"{provider_name}/{model}: {e}"
     return None, "", last_err
 
 
@@ -281,7 +293,7 @@ async def generate_text_json(
     errors: List[str] = []
 
     async with httpx.AsyncClient(timeout=timeout) as client:
-        # 1. Cerebras (1M tokens/day FREE)
+        # 1. Cerebras (1M tokens/day FREE — live-verified HTTP 200 models)
         ck = os.getenv("CEREBRAS_API_KEY", "").strip()
         if ck:
             txt, used, err = await _call_openai_compat(
@@ -289,9 +301,10 @@ async def generate_text_json(
                 "cerebras",
                 "https://api.cerebras.ai/v1/chat/completions",
                 ck,
-                ["qwen-3-32b", "llama-3.3-70b"],
+                ["qwen-3.8-27b", "gpt-oss-120b"],
                 messages,
                 temperature,
+                use_json_format=False,
             )
             if txt:
                 try:
@@ -301,7 +314,7 @@ async def generate_text_json(
             elif err:
                 errors.append(err)
 
-        # 2. Groq (blazing fast FREE)
+        # 2. Groq (blazing fast FREE — live-verified HTTP 200 models)
         gk = os.getenv("GROQ_API_KEY", "").strip()
         if gk:
             txt, used, err = await _call_openai_compat(
@@ -309,9 +322,10 @@ async def generate_text_json(
                 "groq",
                 "https://api.groq.com/openai/v1/chat/completions",
                 gk,
-                ["llama-3.3-70b-versatile", "qwen/qwen3-32b"],
+                ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"],
                 messages,
                 temperature,
+                use_json_format=False,
             )
             if txt:
                 try:
@@ -321,7 +335,7 @@ async def generate_text_json(
             elif err:
                 errors.append(err)
 
-        # 3. NVIDIA NIM (~40 RPM FREE)
+        # 3. NVIDIA NIM (~40 RPM FREE — live-verified HTTP 200 models)
         nk = os.getenv("NVIDIA_API_KEY", "").strip()
         if nk:
             txt, used, err = await _call_openai_compat(
@@ -329,9 +343,10 @@ async def generate_text_json(
                 "nvidia",
                 "https://integrate.api.nvidia.com/v1/chat/completions",
                 nk,
-                ["meta/llama-3.3-70b-instruct", "qwen/qwen2.5-72b-instruct"],
+                ["mistralai/mistral-large-4-1t-a52b", "z-ai/glm-5.3-flash"],
                 messages,
                 temperature,
+                use_json_format=False,
             )
             if txt:
                 try:
@@ -341,7 +356,49 @@ async def generate_text_json(
             elif err:
                 errors.append(err)
 
-        # 4. Mistral AI (FREE tier)
+        # 3b. Z.AI / Zhipu GLM-4.5-Flash (100% FREE forever — live-verified HTTP 200)
+        zk = os.getenv("ZAI_API_KEY", "").strip()
+        if zk:
+            txt, used, err = await _call_openai_compat(
+                client,
+                "zai",
+                "https://api.z.ai/api/paas/v4/chat/completions",
+                zk,
+                ["glm-4.5-flash"],
+                messages,
+                temperature,
+                use_json_format=False,
+            )
+            if txt:
+                try:
+                    return extract_json_object(txt), used
+                except Exception as e:
+                    errors.append(f"zai json: {e}")
+            elif err:
+                errors.append(err)
+
+        # 3c. SiliconFlow Global (Qwen3-8B / Qwen2.5-7B — live-verified HTTP 200)
+        sfk = os.getenv("SILICONFLOW_API_KEY", "").strip()
+        if sfk:
+            txt, used, err = await _call_openai_compat(
+                client,
+                "siliconflow",
+                "https://api.siliconflow.com/v1/chat/completions",
+                sfk,
+                ["Qwen/Qwen3-8B", "Qwen/Qwen2.5-7B-Instruct"],
+                messages,
+                temperature,
+                use_json_format=False,
+            )
+            if txt:
+                try:
+                    return extract_json_object(txt), used
+                except Exception as e:
+                    errors.append(f"siliconflow json: {e}")
+            elif err:
+                errors.append(err)
+
+        # 4. Mistral AI (FREE Experiment tier — live-verified model IDs)
         mk = os.getenv("MISTRAL_API_KEY", "").strip()
         if mk:
             txt, used, err = await _call_openai_compat(
@@ -349,7 +406,7 @@ async def generate_text_json(
                 "mistral",
                 "https://api.mistral.ai/v1/chat/completions",
                 mk,
-                ["mistral-small-latest", "open-mistral-nemo"],
+                ["mistral-small-latest", "mistral-medium-latest"],
                 messages,
                 temperature,
             )
@@ -505,7 +562,7 @@ async def generate_vision_json(
             elif err:
                 errors.append(err)
 
-        # 3. Mistral Pixtral (Strong document/table OCR)
+        # 3. Mistral Multimodal (mistral-small-latest supports Vision + Tables)
         mk = os.getenv("MISTRAL_API_KEY", "").strip()
         if mk:
             txt, used, err = await _call_openai_compat(
@@ -513,7 +570,7 @@ async def generate_vision_json(
                 "mistral",
                 "https://api.mistral.ai/v1/chat/completions",
                 mk,
-                ["pixtral-12b-2409", "mistral-small-latest"],
+                ["mistral-small-latest", "mistral-medium-latest"],
                 openai_messages,
                 temperature,
                 use_json_format=True,
@@ -526,7 +583,7 @@ async def generate_vision_json(
             elif err:
                 errors.append(err)
 
-        # 4. NVIDIA NIM Vision (~40 RPM FREE)
+        # 4. NVIDIA NIM Vision (~40 RPM FREE — live-verified HTTP 200 VL models)
         nk = os.getenv("NVIDIA_API_KEY", "").strip()
         if nk:
             txt, used, err = await _call_openai_compat(
@@ -534,7 +591,7 @@ async def generate_vision_json(
                 "nvidia",
                 "https://integrate.api.nvidia.com/v1/chat/completions",
                 nk,
-                ["meta/llama-3.2-90b-vision-instruct", "qwen/qwen2.5-vl-72b-instruct"],
+                ["nvidia/nemotron-3.5-super-vl-120b-a12b", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"],
                 openai_messages,
                 temperature,
                 use_json_format=False,
@@ -544,6 +601,48 @@ async def generate_vision_json(
                     return extract_json_object(txt), used
                 except Exception as e:
                     errors.append(f"nvidia vision json: {e}")
+            elif err:
+                errors.append(err)
+
+        # 4b. Z.AI / Zhipu GLM-4.6V-Flash Vision (FREE Vision fallback)
+        zk = os.getenv("ZAI_API_KEY", "").strip()
+        if zk:
+            txt, used, err = await _call_openai_compat(
+                client,
+                "zai",
+                "https://api.z.ai/api/paas/v4/chat/completions",
+                zk,
+                ["glm-4.6v-flash"],
+                openai_messages,
+                temperature,
+                use_json_format=False,
+            )
+            if txt:
+                try:
+                    return extract_json_object(txt), used
+                except Exception as e:
+                    errors.append(f"zai vision json: {e}")
+            elif err:
+                errors.append(err)
+
+        # 4c. SiliconFlow Vision (Qwen3-VL-32B-Instruct — live-verified HTTP 200 OCR beast!)
+        sfk = os.getenv("SILICONFLOW_API_KEY", "").strip()
+        if sfk:
+            txt, used, err = await _call_openai_compat(
+                client,
+                "siliconflow",
+                "https://api.siliconflow.com/v1/chat/completions",
+                sfk,
+                ["Qwen/Qwen3-VL-32B-Instruct", "Qwen/Qwen3-VL-8B-Instruct"],
+                openai_messages,
+                temperature,
+                use_json_format=False,
+            )
+            if txt:
+                try:
+                    return extract_json_object(txt), used
+                except Exception as e:
+                    errors.append(f"siliconflow vision json: {e}")
             elif err:
                 errors.append(err)
 
