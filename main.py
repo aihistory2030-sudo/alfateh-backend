@@ -37,6 +37,7 @@ from grader_engine import (
 from remarks_engine import compute_student_average, generate_remark, parse_grade_value
 from exam_builder_engine import generate_bem_exam, export_bem_exam_docx
 from active_learning_engine import generate_active_learning_strategies
+from lesson_plan_engine import generate_lesson_plan, export_lesson_plan_docx
 
 load_dotenv()
 
@@ -3142,6 +3143,295 @@ async def admin_restore_full_db_backup(
     # Ensure owner admin stays active after restore
     seed_default_admin()
     return {"restored": True, "counts": restored_counts}
+
+
+# ==============================================================================
+#  AL-FATEH 2.0: PREPAID ACTIVATION CODES, 69-WILAYA ANALYTICS & AI LESSON PLANS
+# ==============================================================================
+
+class GenerateActivationCodesRequest(BaseModel):
+    plan_key: str = "annual"  # term | annual | lifetime
+    count: int = 5
+    note: str = ""
+
+
+class RedeemActivationCodeRequest(BaseModel):
+    code: str
+
+
+class GenerateLessonPlanRequest(BaseModel):
+    level: str = "middle"  # primary | middle | high
+    grade_year: str = "السنة الرابعة متوسط"
+    subject: str = "التاريخ والجغرافيا"
+    unit_name: str = ""
+    lesson_title: str
+    duration: str = "ساعة واحدة (01 سا)"
+    extra_notes: str = ""
+
+
+class ExportLessonPlanDocxRequest(BaseModel):
+    plan: Dict[str, Any]
+    teacher_name: str = ""
+    school_name: str = ""
+
+
+def _generate_random_code(prefix: str = "FATEH") -> str:
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    p1 = "".join(secrets.choice(alphabet) for _ in range(4))
+    p2 = "".join(secrets.choice(alphabet) for _ in range(4))
+    return f"{prefix}-{p1}-{p2}"
+
+
+@app.post("/api/admin/activation-codes/generate")
+def admin_generate_activation_codes(
+    body: GenerateActivationCodesRequest,
+    admin: Dict[str, Any] = Depends(require_admin),
+):
+    plan_key = (body.plan_key or "annual").strip().lower()
+    plan_meta = SUBSCRIPTION_PLANS.get(plan_key)
+    if not plan_meta:
+        raise HTTPException(status_code=400, detail="نوع الباقة غير صالح (term / annual / lifetime)")
+    count = max(1, min(int(body.count or 1), 100))
+    prefix_map = {"term": "FTH-T", "annual": "FTH-Y", "lifetime": "FTH-L"}
+    prefix = prefix_map.get(plan_key, "FATEH")
+    created_codes: List[Dict[str, Any]] = []
+    with get_db() as conn:
+        for _ in range(count):
+            for _attempt in range(10):
+                code = _generate_random_code(prefix)
+                existing = conn.execute(
+                    "SELECT id FROM activation_codes WHERE code = ?", (code,)
+                ).fetchone()
+                if not existing:
+                    break
+            cur = conn.execute(
+                """
+                INSERT INTO activation_codes (code, plan_key, duration_days, quota, note, created_by_admin_id)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    code,
+                    plan_key,
+                    int(plan_meta["duration_days"]),
+                    int(plan_meta["quota"]),
+                    (body.note or "").strip(),
+                    admin["id"],
+                ),
+            )
+            created_codes.append(
+                {
+                    "id": cur.lastrowid,
+                    "code": code,
+                    "plan_key": plan_key,
+                    "plan_name": plan_meta["name"],
+                    "duration_days": int(plan_meta["duration_days"]),
+                    "quota": int(plan_meta["quota"]),
+                    "note": (body.note or "").strip(),
+                    "is_used": False,
+                }
+            )
+    return {"created": len(created_codes), "codes": created_codes}
+
+
+@app.get("/api/admin/activation-codes")
+def admin_list_activation_codes(admin: Dict[str, Any] = Depends(require_admin)):
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT ac.*, u.full_name AS used_by_name, u.email AS used_by_email, u.wilaya AS used_by_wilaya
+            FROM activation_codes ac
+            LEFT JOIN users u ON u.id = ac.used_by_user_id
+            ORDER BY ac.id DESC
+            LIMIT 300
+            """
+        ).fetchall()
+    items = []
+    for r in rows:
+        d = dict(r)
+        plan_meta = SUBSCRIPTION_PLANS.get(d.get("plan_key", ""), {})
+        d["plan_name"] = plan_meta.get("name", d.get("plan_key", ""))
+        d["is_used"] = bool(d.get("is_used"))
+        items.append(d)
+    return {"items": items}
+
+
+@app.delete("/api/admin/activation-codes/{code_id}")
+def admin_delete_activation_code(
+    code_id: int,
+    admin: Dict[str, Any] = Depends(require_admin),
+):
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id, is_used FROM activation_codes WHERE id = ?", (code_id,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="الكود غير موجود")
+        conn.execute("DELETE FROM activation_codes WHERE id = ?", (code_id,))
+    return {"deleted": True, "id": code_id}
+
+
+@app.post("/api/billing/redeem-code")
+def redeem_activation_code(
+    body: RedeemActivationCodeRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    code_clean = (body.code or "").strip().upper()
+    if not code_clean or len(code_clean) < 6:
+        raise HTTPException(status_code=400, detail="يرجى إدخال كود التفعيل بشكل صحيح")
+
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM activation_codes WHERE UPPER(code) = ?", (code_clean,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="كود التفعيل غير صحيح، يرجى التأكد من الأحرف والأرقام")
+        if int(row["is_used"] or 0) == 1:
+            raise HTTPException(status_code=409, detail="هذا الكود مستعمل من قبل ولا يمكن استخدامه مجدداً")
+
+        plan_key = row["plan_key"]
+        plan_meta = SUBSCRIPTION_PLANS.get(plan_key, {"name": plan_key, "duration_days": 365, "quota": 5000})
+        duration_days = int(row["duration_days"] or plan_meta["duration_days"])
+        quota = int(row["quota"] or plan_meta["quota"])
+        expires_at = (datetime.now(timezone.utc) + timedelta(days=duration_days)).isoformat()
+
+        conn.execute(
+            """
+            UPDATE activation_codes
+            SET is_used = 1, used_by_user_id = ?, used_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (user["id"], row["id"]),
+        )
+        conn.execute(
+            """
+            UPDATE users
+            SET plan = ?, scan_quota = ?, plan_expires_at = ?
+            WHERE id = ?
+            """,
+            (plan_key, quota, expires_at, user["id"]),
+        )
+        updated_user = conn.execute(
+            "SELECT * FROM users WHERE id = ?", (user["id"],)
+        ).fetchone()
+
+    return {
+        "redeemed": True,
+        "plan": plan_key,
+        "plan_name": plan_meta["name"],
+        "scan_quota": quota,
+        "plan_expires_at": expires_at,
+        "message": f"🎉 مبروك! تم تفعيل {plan_meta['name']} لحسابك بنجاح وفوراً.",
+        "user": _serialize_user(updated_user) if updated_user else None,
+    }
+
+
+@app.get("/api/admin/analytics/growth")
+def admin_growth_analytics(admin: Dict[str, Any] = Depends(require_admin)):
+    with get_db() as conn:
+        wilaya_rows = conn.execute(
+            """
+            SELECT COALESCE(NULLIF(TRIM(wilaya), ''), 'غير محددة') AS wilaya,
+                   COUNT(*) AS teachers_count,
+                   SUM(CASE WHEN plan != 'free' THEN 1 ELSE 0 END) AS paid_count,
+                   COALESCE(SUM(scans_used), 0) AS total_scans
+            FROM users
+            WHERE role != 'admin'
+            GROUP BY COALESCE(NULLIF(TRIM(wilaya), ''), 'غير محددة')
+            ORDER BY teachers_count DESC
+            """
+        ).fetchall()
+
+        plan_rows = conn.execute(
+            """
+            SELECT plan, COUNT(*) AS count
+            FROM users
+            WHERE role != 'admin'
+            GROUP BY plan
+            ORDER BY count DESC
+            """
+        ).fetchall()
+
+        codes_summary = conn.execute(
+            """
+            SELECT COUNT(*) AS total_codes,
+                   SUM(CASE WHEN is_used = 1 THEN 1 ELSE 0 END) AS used_codes,
+                   SUM(CASE WHEN is_used = 0 THEN 1 ELSE 0 END) AS available_codes
+            FROM activation_codes
+            """
+        ).fetchone()
+
+        referral_total = conn.execute(
+            "SELECT COALESCE(SUM(referrals_count), 0) AS total FROM users"
+        ).fetchone()
+
+        top_referrers = conn.execute(
+            """
+            SELECT full_name, wilaya, referral_code, referrals_count, plan
+            FROM users
+            WHERE referrals_count > 0
+            ORDER BY referrals_count DESC
+            LIMIT 10
+            """
+        ).fetchall()
+
+    return {
+        "by_wilaya": [dict(r) for r in wilaya_rows],
+        "wilayas_covered": sum(1 for r in wilaya_rows if r["wilaya"] != "غير محددة"),
+        "by_plan": [dict(r) for r in plan_rows],
+        "codes_summary": {
+            "total_codes": int(codes_summary["total_codes"] or 0) if codes_summary else 0,
+            "used_codes": int(codes_summary["used_codes"] or 0) if codes_summary else 0,
+            "available_codes": int(codes_summary["available_codes"] or 0) if codes_summary else 0,
+        },
+        "total_referrals": int(referral_total["total"] or 0) if referral_total else 0,
+        "top_referrers": [dict(r) for r in top_referrers],
+    }
+
+
+@app.post("/api/lesson-plans/generate")
+async def api_generate_lesson_plan(
+    body: GenerateLessonPlanRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    if not (body.lesson_title or "").strip():
+        raise HTTPException(status_code=400, detail="يرجى كتابة عنوان الدرس أو الوضعية التعلمية")
+
+    api_key = _resolve_gemini_key(user)
+    plan = await generate_lesson_plan(
+        level=body.level,
+        grade_year=body.grade_year,
+        subject=body.subject,
+        unit_name=body.unit_name,
+        lesson_title=body.lesson_title.strip(),
+        duration=body.duration,
+        extra_notes=body.extra_notes,
+        api_key_override=api_key,
+    )
+    return plan
+
+
+@app.post("/api/lesson-plans/export-docx")
+def api_export_lesson_plan_docx(
+    body: ExportLessonPlanDocxRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    teacher_name = (body.teacher_name or user.get("full_name") or "").strip()
+    school_name = (body.school_name or user.get("school_name") or "").strip()
+    docx_bytes = export_lesson_plan_docx(
+        plan=body.plan,
+        teacher_name=teacher_name,
+        school_name=school_name,
+    )
+    title_slug = re.sub(r"[^\w\u0600-\u06FF-]+", "_", str((body.plan.get("header") or {}).get("lesson_title") or "lesson_plan"))[:40]
+    from urllib.parse import quote
+    encoded_name = quote(f"مذكرة_{title_slug}.docx")
+    return StreamingResponse(
+        io.BytesIO(docx_bytes),
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={
+            "Content-Disposition": f"attachment; filename=\"lesson_plan.docx\"; filename*=UTF-8''{encoded_name}"
+        },
+    )
 
 
 # ---------- Serve Static Frontend on cPanel Passenger (when deployed on alfateh.iiwjhsai.org) ----------

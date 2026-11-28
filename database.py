@@ -316,6 +316,19 @@ def init_db():
                 key TEXT PRIMARY KEY,
                 value TEXT DEFAULT ''
             );
+
+            CREATE TABLE IF NOT EXISTS activation_codes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT UNIQUE NOT NULL,
+                plan_key TEXT NOT NULL DEFAULT 'term',
+                scan_quota INTEGER NOT NULL DEFAULT 500,
+                note TEXT DEFAULT '',
+                is_used INTEGER NOT NULL DEFAULT 0,
+                used_by_user_id INTEGER,
+                used_by_email TEXT DEFAULT '',
+                used_at TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
         """)
         # Safe migration for existing databases
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(classes)").fetchall()]
