@@ -263,6 +263,10 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class GoogleAuthRequest(BaseModel):
+    credential: str
+
+
 class StudentGradeUpdate(BaseModel):
     student_id: int
     eval_grade: Optional[str] = None
@@ -358,6 +362,77 @@ def login(req: LoginRequest):
             ).fetchone()
         )
     return {"token": create_token(user["id"], user["email"]), "user": user}
+
+
+@app.get("/api/auth/google-config")
+def google_auth_config():
+    cid = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    return {"enabled": bool(cid), "client_id": cid}
+
+
+@app.post("/api/auth/google")
+async def google_login(req: GoogleAuthRequest):
+    """Fast 1-click Sign-In / Sign-Up via verified Google (Gmail) ID Token."""
+    import httpx as _httpx
+    cid = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    token_str = (req.credential or "").strip()
+    if not token_str:
+        raise HTTPException(status_code=400, detail="رمز التحقق من Google مفقود")
+
+    try:
+        async with _httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(
+                "https://oauth2.googleapis.com/tokeninfo",
+                params={"id_token": token_str},
+            )
+        if resp.status_code != 200:
+            raise HTTPException(status_code=401, detail="تعذر التحقق من حساب Google، يرجى المحاولة مجدداً")
+        info = resp.json()
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=502, detail="تعذر الاتصال بخدمة التحقق من Google حالياً")
+
+    if cid and info.get("aud") != cid:
+        raise HTTPException(status_code=401, detail="رمز Google غير مطابق لتطبيق منصة الفاتح")
+
+    email = (info.get("email") or "").strip().lower()
+    if not email or str(info.get("email_verified", "")).lower() not in ("true", "1"):
+        raise HTTPException(status_code=400, detail="حساب Gmail غير مفعّل أو لا يحتوي على بريد إلكتروني صالح")
+
+    full_name = (info.get("name") or email.split("@")[0]).strip()
+    is_new = False
+
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE lower(email) = ?", (email,)).fetchone()
+        if row:
+            if not row["is_active"]:
+                raise HTTPException(status_code=403, detail="تم إيقاف هذا الحساب. يرجى التواصل مع الإدارة.")
+            user = dict(
+                conn.execute(
+                    f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?", (row["id"],)
+                ).fetchone()
+            )
+        else:
+            is_new = True
+            random_pw = hash_password(f"google-oauth-{uuid.uuid4().hex}")
+            is_owner = email == OWNER_ADMIN_EMAIL
+            role = "admin" if is_owner else "teacher"
+            plan = "lifetime" if is_owner else "free"
+            quota = 999999 if is_owner else 7
+            cur = conn.execute(
+                """
+                INSERT INTO users (full_name, email, password_hash, phone, school_name, wilaya, level, subject, role, is_active, plan, scan_quota)
+                VALUES (?, ?, ?, '', '', '44 - عين الدفلى', 'middle', 'التاريخ والجغرافيا', ?, 1, ?, ?)
+                """,
+                (full_name, email, random_pw, role, plan, quota),
+            )
+            uid = cur.lastrowid
+            user = dict(
+                conn.execute(f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?", (uid,)).fetchone()
+            )
+
+    return {"token": create_token(user["id"], user["email"]), "user": user, "is_new": is_new}
 
 
 @app.post("/api/auth/admin-demo")
