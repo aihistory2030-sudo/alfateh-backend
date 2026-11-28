@@ -14,7 +14,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 
 from analytics_engine import compute_class_analytics
-from database import UPLOAD_DIR, get_db, init_db
+from database import DB_BACKEND, UPLOAD_DIR, get_db, init_db
 from excel_engine import (
     build_sample_multi_sheet_raqmana_excel,
     build_sample_raqmana_excel,
@@ -183,6 +183,7 @@ class RegisterRequest(BaseModel):
     wilaya: str = "الجزائر"
     level: str = "middle"
     subject: str = ""
+    ref_code: str = ""
 
 
 class ProfileUpdateRequest(BaseModel):
@@ -192,6 +193,7 @@ class ProfileUpdateRequest(BaseModel):
     wilaya: str = "الجزائر"
     level: str = "middle"
     subject: str = ""
+    ref_code: str = ""
 
 
 class PasswordChangeRequest(BaseModel):
@@ -208,6 +210,7 @@ class AdminCreateUserRequest(BaseModel):
     wilaya: str = "الجزائر"
     level: str = "middle"
     subject: str = ""
+    ref_code: str = ""
     role: str = "teacher"
     plan: str = "free"
     scan_quota: int = 30
@@ -265,6 +268,7 @@ class LoginRequest(BaseModel):
 
 class GoogleAuthRequest(BaseModel):
     credential: str
+    ref_code: str = ""
 
 
 class StudentGradeUpdate(BaseModel):
@@ -305,9 +309,56 @@ def health():
     return {
         "status": "ok",
         "service": "Alamati Algeria API",
+        "db_backend": DB_BACKEND,
         "ai_configured": has_any_ai_key(),
         "ai_providers": ai_info["active_list"],
         "ai_provider_count": ai_info["active_count"],
+    }
+
+
+def _ensure_user_referral_code(conn, user_id: int) -> str:
+    row = conn.execute("SELECT referral_code FROM users WHERE id = ?", (user_id,)).fetchone()
+    existing = (row["referral_code"] or "").strip() if row else ""
+    if existing:
+        return existing
+    code = f"FATEH-{user_id}{uuid.uuid4().hex[:4].upper()}"
+    conn.execute("UPDATE users SET referral_code = ? WHERE id = ?", (code, user_id))
+    return code
+
+
+def _apply_referral_bonus(conn, new_user_id: int, ref_code: str) -> None:
+    code = (ref_code or "").strip().upper()
+    if not code:
+        return
+    referrer = conn.execute(
+        "SELECT id FROM users WHERE upper(referral_code) = ? AND id != ?",
+        (code, new_user_id),
+    ).fetchone()
+    if not referrer:
+        return
+    conn.execute(
+        "UPDATE users SET referral_count = COALESCE(referral_count, 0) + 1, scan_quota = scan_quota + 3 WHERE id = ?",
+        (referrer["id"],),
+    )
+    conn.execute(
+        "UPDATE users SET referred_by = ?, scan_quota = scan_quota + 1 WHERE id = ?",
+        (referrer["id"], new_user_id),
+    )
+
+
+@app.get("/api/referral/info")
+def get_referral_info(user=Depends(get_current_user)):
+    with get_db() as conn:
+        code = _ensure_user_referral_code(conn, user["id"])
+        row = conn.execute(
+            "SELECT COALESCE(referral_count, 0) AS rc FROM users WHERE id = ?", (user["id"],)
+        ).fetchone()
+        count = int(row["rc"]) if row else 0
+    return {
+        "referral_code": code,
+        "referral_url": f"https://alfateh.iiwjhsai.org/?ref={code}",
+        "referral_count": count,
+        "bonus_scans_earned": count * 3,
     }
 
 
@@ -338,6 +389,9 @@ def register(req: RegisterRequest):
             ),
         )
         user_id = cur.lastrowid
+        _ensure_user_referral_code(conn, user_id)
+        if getattr(req, "ref_code", ""):
+            _apply_referral_bonus(conn, user_id, req.ref_code)
         user = dict(
             conn.execute(
                 f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?",
@@ -428,6 +482,9 @@ async def google_login(req: GoogleAuthRequest):
                 (full_name, email, random_pw, role, plan, quota),
             )
             uid = cur.lastrowid
+            _ensure_user_referral_code(conn, uid)
+            if req.ref_code:
+                _apply_referral_bonus(conn, uid, req.ref_code)
             user = dict(
                 conn.execute(f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?", (uid,)).fetchone()
             )

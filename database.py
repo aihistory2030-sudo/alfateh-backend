@@ -1,25 +1,134 @@
 import sqlite3
 import os
+import re
 from contextlib import contextmanager
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "alamati.db")
 UPLOAD_DIR = os.path.join(os.path.dirname(__file__), "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+IS_POSTGRES = DATABASE_URL.startswith("postgres://") or DATABASE_URL.startswith("postgresql://")
+DB_BACKEND = "postgresql" if IS_POSTGRES else "sqlite"
+
+
+def _translate_sql_for_pg(sql: str) -> str:
+    """Translates SQLite-flavored SQL statements cleanly to PostgreSQL."""
+    s = sql
+    s = re.sub(r"INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT", "SERIAL PRIMARY KEY", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bBLOB\b", "BYTEA", s)
+    s = re.sub(r"\bREAL\b", "DOUBLE PRECISION", s)
+    # Handle INSERT OR IGNORE -> INSERT ... ON CONFLICT DO NOTHING
+    is_insert_ignore = bool(re.search(r"INSERT\s+OR\s+IGNORE\s+INTO", s, flags=re.IGNORECASE))
+    if is_insert_ignore:
+        s = re.sub(r"INSERT\s+OR\s+IGNORE\s+INTO", "INSERT INTO", s, flags=re.IGNORECASE)
+        s = s.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+    # Replace SQLite ? placeholders with PostgreSQL %s
+    s = s.replace("?", "%s")
+    return s
+
+
+class _PgCursorWrapper:
+    def __init__(self, cur, lastrowid=None):
+        self._cur = cur
+        self.lastrowid = lastrowid
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+
+class _PgConnectionWrapper:
+    """Drop-in sqlite3-compatible wrapper around psycopg3 PostgreSQL connection."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql: str, params=()):
+        stripped = sql.strip()
+        # Handle PRAGMA table_info(tbl) -> PostgreSQL information_schema
+        m_pragma = re.match(r"PRAGMA\s+table_info\((\w+)\)", stripped, flags=re.IGNORECASE)
+        if m_pragma:
+            tbl = m_pragma.group(1).lower()
+            cur = self._conn.cursor()
+            cur.execute(
+                "SELECT column_name AS name FROM information_schema.columns WHERE table_name = %s",
+                (tbl,),
+            )
+            return _PgCursorWrapper(cur)
+
+        pg_sql = _translate_sql_for_pg(stripped)
+        cur = self._conn.cursor()
+        # Automatically append RETURNING id on INSERT INTO tables that have serial id
+        wants_id = (
+            pg_sql.upper().startswith("INSERT INTO")
+            and "ON CONFLICT" not in pg_sql.upper()
+            and "RETURNING" not in pg_sql.upper()
+            and "platform_settings" not in pg_sql.lower()
+        )
+        if wants_id:
+            try:
+                cur.execute(pg_sql.rstrip(";") + " RETURNING id", params or ())
+                row = cur.fetchone()
+                last_id = row["id"] if row and "id" in row else None
+                return _PgCursorWrapper(cur, lastrowid=last_id)
+            except Exception:
+                self._conn.rollback()
+                cur = self._conn.cursor()
+                cur.execute(pg_sql, params or ())
+                return _PgCursorWrapper(cur)
+        cur.execute(pg_sql, params or ())
+        return _PgCursorWrapper(cur)
+
+    def executescript(self, script: str):
+        for stmt in script.split(";"):
+            st = stmt.strip()
+            if st:
+                self.execute(st)
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+    def close(self):
+        self._conn.close()
+
 
 @contextmanager
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    if IS_POSTGRES:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        pg_url = DATABASE_URL
+        if pg_url.startswith("postgres://"):
+            pg_url = "postgresql://" + pg_url[len("postgres://") :]
+        raw_conn = psycopg.connect(pg_url, row_factory=dict_row)
+        conn = _PgConnectionWrapper(raw_conn)
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+    else:
+        conn = sqlite3.connect(DB_PATH)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
 
 def init_db():
@@ -229,6 +338,9 @@ def init_db():
             ("scan_quota", "INTEGER NOT NULL DEFAULT 7"),
             ("scans_used", "INTEGER NOT NULL DEFAULT 0"),
             ("plan_expires_at", "TEXT DEFAULT ''"),
+            ("referral_code", "TEXT DEFAULT ''"),
+            ("referred_by", "INTEGER"),
+            ("referral_count", "INTEGER NOT NULL DEFAULT 0"),
         ]
         for col_name, col_def in user_migrations:
             if col_name not in ucols:
