@@ -38,7 +38,7 @@ def init_db():
                 role TEXT NOT NULL DEFAULT 'teacher',
                 is_active INTEGER NOT NULL DEFAULT 1,
                 plan TEXT NOT NULL DEFAULT 'free',
-                scan_quota INTEGER NOT NULL DEFAULT 30,
+                scan_quota INTEGER NOT NULL DEFAULT 7,
                 scans_used INTEGER NOT NULL DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
@@ -226,7 +226,7 @@ def init_db():
             ("role", "TEXT NOT NULL DEFAULT 'teacher'"),
             ("is_active", "INTEGER NOT NULL DEFAULT 1"),
             ("plan", "TEXT NOT NULL DEFAULT 'free'"),
-            ("scan_quota", "INTEGER NOT NULL DEFAULT 3"),
+            ("scan_quota", "INTEGER NOT NULL DEFAULT 7"),
             ("scans_used", "INTEGER NOT NULL DEFAULT 0"),
             ("plan_expires_at", "TEXT DEFAULT ''"),
         ]
@@ -240,7 +240,7 @@ def init_db():
             "baridimob_ccp": "00000000 / 00",
             "baridimob_holder": "الدكتور محمد فتحة — منصة الفاتح",
             "baridimob_phone": "0550 00 00 00",
-            "baridimob_note": "أرسل مبلغ الباقة المختارة عبر تطبيق بريدي موب (BaridiMob)، ثم ارفع صورة وصل التحويل ليتم تفعيل حسابك فور مراجعتها من الإدارة.",
+            "baridimob_note": "أرسل مبلغ الباقة المختارة عبر مركز البريد أو عبر تطبيق بريدي موب (BaridiMob)، ثم قم برفع صورة وصل التحويل فقط دون إضافة أي بيانات شخصية. ملاحظة هامة للحماية من الاحتيال: لا تكتب أبداً بيانات بطاقتك الذهبية أو رقم حسابك البريدي مهما كان الأمر، فالتطبيق لا يطلب منكم هذه الأمور أبداً، يكفي فقط تصوير ورفع صورة الوصل الذي قمت بالتحويل به.",
         }
         for k, v in default_settings.items():
             conn.execute(

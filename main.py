@@ -59,6 +59,17 @@ USER_PUBLIC_COLS = (
     "role, is_active, plan, scan_quota, scans_used, created_at"
 )
 
+CLASS_PUBLIC_COLS = (
+    "id, user_id, name, subject, level, max_grade, has_test2, term, academic_year, "
+    "original_filename, stored_excel_path, workbook_id, sheet_name, excel_mapping_json, created_at"
+)
+
+
+def sanitize_class_row(row) -> Dict[str, Any]:
+    d = dict(row)
+    d.pop("original_excel_blob", None)
+    return d
+
 
 OWNER_ADMIN_EMAIL = os.getenv("OWNER_ADMIN_EMAIL", "ai.history.2030@gmail.com").strip().lower()
 OWNER_ADMIN_PASSWORD = os.getenv("OWNER_ADMIN_PASSWORD", "Alfateh@2026")
@@ -66,6 +77,11 @@ OWNER_ADMIN_PASSWORD = os.getenv("OWNER_ADMIN_PASSWORD", "Alfateh@2026")
 
 def seed_default_admin():
     with get_db() as conn:
+        # Remove legacy demo/old admin accounts if they exist, keeping only Dr. Mohamed Fetha
+        conn.execute(
+            "DELETE FROM users WHERE lower(email) IN ('prof.demo@alamati.dz', 'admin@alamati.dz') AND lower(email) != ?",
+            (OWNER_ADMIN_EMAIL,),
+        )
         owner = conn.execute(
             "SELECT id, role FROM users WHERE lower(email) = ?", (OWNER_ADMIN_EMAIL,)
         ).fetchone()
@@ -91,6 +107,8 @@ def seed_default_admin():
                 "UPDATE users SET role = 'admin', is_active = 1, plan = 'lifetime', scan_quota = 999999 WHERE id = ?",
                 (owner["id"],),
             )
+        # Upgrade any existing free trial accounts with old 3-trial limit to 7 free trials
+        conn.execute("UPDATE users SET scan_quota = 7 WHERE plan = 'free' AND role != 'admin' AND scan_quota = 3")
 
 
 init_db()
@@ -128,6 +146,7 @@ def get_current_user(authorization: Optional[str] = Header(default=None)) -> Dic
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGO])
         user_id = int(payload["sub"])
+        token_email = (payload.get("email") or "").strip().lower()
     except Exception:
         raise HTTPException(status_code=401, detail="جلسة العمل منتهية، أعد تسجيل الدخول")
 
@@ -136,6 +155,11 @@ def get_current_user(authorization: Optional[str] = Header(default=None)) -> Dic
             f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?",
             (user_id,),
         ).fetchone()
+        if not user and token_email:
+            user = conn.execute(
+                f"SELECT {USER_PUBLIC_COLS} FROM users WHERE lower(email) = ?",
+                (token_email,),
+            ).fetchone()
         if not user:
             raise HTTPException(status_code=401, detail="المستخدم غير موجود")
         if not user["is_active"]:
@@ -292,7 +316,7 @@ def register(req: RegisterRequest):
         cur = conn.execute(
             """
             INSERT INTO users (full_name, email, password_hash, phone, school_name, wilaya, level, subject, role, is_active, plan, scan_quota)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'teacher', 1, 'free', 3)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'teacher', 1, 'free', 7)
             """,
             (
                 req.full_name.strip(),
@@ -348,81 +372,11 @@ def admin_demo_login():
 
 @app.post("/api/auth/demo")
 def demo_login():
-    """One-click demo Algerian teacher account with a pre-loaded sample class."""
-    email = "prof.demo@alamati.dz"
-    with get_db() as conn:
-        row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
-        if row and row["full_name"] == "أ. كريم بن يوسف":
-            conn.execute(
-                "UPDATE users SET full_name = ?, wilaya = ? WHERE id = ?",
-                ("الأستاذ محمد فتحة", "عين الدفلى", row["id"]),
-            )
-            row = conn.execute("SELECT * FROM users WHERE id = ?", (row["id"],)).fetchone()
-        if not row:
-            cur = conn.execute(
-                """
-                INSERT INTO users (full_name, email, password_hash, school_name, wilaya, level)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                ("الأستاذ محمد فتحة", email, hash_password("demo1234"), "متوسطة الأمير عبد القادر", "عين الدفلى", "middle"),
-            )
-            user_id = cur.lastrowid
-            # Create an initial sample Raqmana class
-            sample_bytes = build_sample_raqmana_excel(level="middle")
-            stored_path = os.path.join(UPLOAD_DIR, f"demo_{uuid.uuid4().hex}.xlsx")
-            with open(stored_path, "wb") as f:
-                f.write(sample_bytes)
-            parsed = parse_raqmana_excel(stored_path, level="middle", max_grade=20.0)
-            c_cur = conn.execute(
-                """
-                INSERT INTO classes (user_id, name, subject, level, max_grade, term, academic_year, original_filename, stored_excel_path, excel_mapping_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    user_id,
-                    "4 متوسط - فوج 1",
-                    "الرياضيات",
-                    "middle",
-                    20.0,
-                    "الفصل الأول",
-                    "2026/2027",
-                    "raqmana_4AM1_math.xlsx",
-                    stored_path,
-                    json.dumps(parsed["mapping"], ensure_ascii=False),
-                ),
-            )
-            class_id = c_cur.lastrowid
-            for st in parsed["students"]:
-                conn.execute(
-                    """
-                    INSERT INTO students (class_id, row_index, student_code, last_name, first_name, birth_date, eval_grade, test1_grade, test2_grade, exam_grade, average, remark)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        class_id,
-                        st["row_index"],
-                        st["student_code"],
-                        st["last_name"],
-                        st["first_name"],
-                        st["birth_date"],
-                        st["eval_grade"],
-                        st["test1_grade"],
-                        st["test2_grade"],
-                        st["exam_grade"],
-                        st["average"],
-                        st["remark"],
-                    ),
-                )
-        else:
-            user_id = row["id"]
-
-        user = dict(
-            conn.execute(
-                f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?",
-                (user_id,),
-            ).fetchone()
-        )
-    return {"token": create_token(user_id, email), "user": user}
+    """Disabled: teachers register their own account instead of using a shared demo account."""
+    raise HTTPException(
+        status_code=403,
+        detail="تم إلغاء الحساب التجريبي العام. يرجى إنشاء حساب أستاذ جديد مجاناً أو تسجيل الدخول بحسابك.",
+    )
 
 
 @app.get("/api/auth/me")
@@ -658,8 +612,8 @@ def download_sample_excel(level: str = "middle"):
 def list_classes(user=Depends(get_current_user)):
     with get_db() as conn:
         rows = conn.execute(
-            """
-            SELECT c.*,
+            f"""
+            SELECT {', '.join('c.' + col.strip() for col in CLASS_PUBLIC_COLS.split(','))},
                    (SELECT COUNT(*) FROM students s WHERE s.class_id = c.id) AS student_count,
                    (SELECT COUNT(*) FROM students s WHERE s.class_id = c.id AND s.average IS NOT NULL) AS graded_count,
                    (SELECT ROUND(AVG(s.average), 2) FROM students s WHERE s.class_id = c.id AND s.average IS NOT NULL) AS class_average,
@@ -670,7 +624,7 @@ def list_classes(user=Depends(get_current_user)):
             """,
             (user["id"],),
         ).fetchall()
-    return {"classes": [dict(r) for r in rows]}
+    return {"classes": [sanitize_class_row(r) for r in rows]}
 
 
 @app.post("/api/classes/import")
@@ -856,7 +810,7 @@ def create_sample_class(
 def get_class_detail(class_id: int, user=Depends(get_current_user)):
     with get_db() as conn:
         cls = conn.execute(
-            "SELECT * FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])
+            f"SELECT {CLASS_PUBLIC_COLS} FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])
         ).fetchone()
         if not cls:
             raise HTTPException(status_code=404, detail="الفوج غير موجود")
@@ -865,7 +819,7 @@ def get_class_detail(class_id: int, user=Depends(get_current_user)):
         ).fetchall()
     student_list = [dict(s) for s in students]
     analytics = compute_class_analytics(student_list, max_grade=cls["max_grade"])
-    return {"class": dict(cls), "students": student_list, "analytics": analytics}
+    return {"class": sanitize_class_row(cls), "students": student_list, "analytics": analytics}
 
 
 @app.delete("/api/classes/{class_id}")
@@ -897,8 +851,8 @@ def delete_class(class_id: int, user=Depends(get_current_user)):
 def list_workbooks(user=Depends(get_current_user)):
     with get_db() as conn:
         rows = conn.execute(
-            """
-            SELECT c.*,
+            f"""
+            SELECT {', '.join('c.' + col.strip() for col in CLASS_PUBLIC_COLS.split(','))},
                    (SELECT COUNT(*) FROM students s WHERE s.class_id = c.id) AS student_count,
                    (SELECT COUNT(*) FROM students s WHERE s.class_id = c.id AND s.average IS NOT NULL) AS graded_count,
                    (SELECT ROUND(AVG(s.average), 2) FROM students s WHERE s.class_id = c.id AND s.average IS NOT NULL) AS class_average,
@@ -912,7 +866,7 @@ def list_workbooks(user=Depends(get_current_user)):
 
     grouped: Dict[str, Dict[str, Any]] = {}
     for r in rows:
-        d = dict(r)
+        d = sanitize_class_row(r)
         wb_key = d["workbook_id"] or f"single_{d['id']}"
         if wb_key not in grouped:
             grouped[wb_key] = {
@@ -1176,8 +1130,8 @@ def update_class_settings(
             )
             conn.execute("UPDATE students SET average = ? WHERE id = ?", (avg, st["id"]))
 
-        updated_cls = dict(
-            conn.execute("SELECT * FROM classes WHERE id = ?", (class_id,)).fetchone()
+        updated_cls = sanitize_class_row(
+            conn.execute(f"SELECT {CLASS_PUBLIC_COLS} FROM classes WHERE id = ?", (class_id,)).fetchone()
         )
         updated_students = [
             dict(s)
@@ -1636,7 +1590,7 @@ async def extract_document_preview(
 def get_continuous_assessment(class_id: int, user=Depends(get_current_user)):
     with get_db() as conn:
         cls = conn.execute(
-            "SELECT * FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])
+            f"SELECT {CLASS_PUBLIC_COLS} FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])
         ).fetchone()
         if not cls:
             raise HTTPException(status_code=404, detail="الفوج غير موجود")
@@ -2260,7 +2214,7 @@ class SaveTermRecordsRequest(BaseModel):
 @app.get("/api/classes/{class_id}/term-tracker")
 def get_term_tracker(class_id: int, user=Depends(get_current_user)):
     with get_db() as conn:
-        cls = conn.execute("SELECT * FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])).fetchone()
+        cls = conn.execute(f"SELECT {CLASS_PUBLIC_COLS} FROM classes WHERE id = ? AND user_id = ?", (class_id, user["id"])).fetchone()
         if not cls:
             raise HTTPException(status_code=404, detail="الفوج غير موجود")
         rows = conn.execute(
@@ -2394,7 +2348,7 @@ def get_grader_error_analysis(subject: str = "", user=Depends(get_current_user))
 @app.get("/api/backup/export")
 def export_user_backup(user=Depends(get_current_user)):
     with get_db() as conn:
-        classes = [dict(r) for r in conn.execute("SELECT * FROM classes WHERE user_id = ?", (user["id"],)).fetchall()]
+        classes = [sanitize_class_row(r) for r in conn.execute(f"SELECT {CLASS_PUBLIC_COLS} FROM classes WHERE user_id = ?", (user["id"],)).fetchall()]
         class_ids = [c["id"] for c in classes]
         students = []
         ca_rows = []
@@ -2555,8 +2509,10 @@ def ensure_trial_available(user: Dict[str, Any]):
             except ValueError:
                 pass
         return
-    # Free user: enforce 3 free trials (or current scan_quota)
-    quota = int(user.get("scan_quota") or 3)
+    # Free user: enforce 7 free trials (or current scan_quota); admin is always unlimited
+    if user.get("role") == "admin":
+        return
+    quota = int(user.get("scan_quota") or 7)
     used = int(user.get("scans_used") or 0)
     if used >= quota:
         raise HTTPException(
@@ -2592,7 +2548,7 @@ def get_billing_info(user=Depends(get_current_user)):
             ).fetchall()
         ]
     plan = urow["plan"] if urow else "free"
-    quota = int(urow["scan_quota"] or 3) if urow else 3
+    quota = int(urow["scan_quota"] or 7) if urow else 7
     used = int(urow["scans_used"] or 0) if urow else 0
     remaining = max(0, quota - used) if plan == "free" else 999999
     return {
