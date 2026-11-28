@@ -320,7 +320,33 @@ def _patch_worksheet_xml(sheet_xml_bytes: bytes, cell_updates: Dict[Tuple[int, i
                 t_el.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
                 t_el.text = str(value)
 
-    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    # Preserve the ENTIRE original worksheet XML byte-for-byte outside <sheetData>...</sheetData>
+    # (prevents ElementTree from stripping xmlns:* declarations referenced by mc:Ignorable,
+    # which causes Excel / WPS / Android Excel to render the patched sheet BLANK!).
+    orig_text = sheet_xml_bytes.decode("utf-8-sig", errors="replace")
+    sd_start = orig_text.find("<sheetData")
+    if sd_start == -1:
+        return sheet_xml_bytes
+    sd_close = orig_text.find("</sheetData>", sd_start)
+    if sd_close != -1:
+        sd_end = sd_close + len("</sheetData>")
+    else:
+        # Self-closing <sheetData/>
+        sd_self_end = orig_text.find("/>", sd_start)
+        if sd_self_end == -1:
+            return sheet_xml_bytes
+        sd_end = sd_self_end + 2
+
+    new_sd = ET.tostring(sheet_data, encoding="unicode")
+    # Strip redundant default namespace declaration added by ET.tostring on the inner <sheetData> element
+    new_sd = re.sub(
+        r'\s+xmlns="http://schemas\.openxmlformats\.org/spreadsheetml/2006/main"',
+        "",
+        new_sd,
+        count=1,
+    )
+    patched_text = orig_text[:sd_start] + new_sd + orig_text[sd_end:]
+    return patched_text.encode("utf-8")
 
 
 def patch_raqmana_xlsx_exact(
@@ -403,7 +429,13 @@ def patch_raqmana_xlsx_exact(
                 raw = zin.read(info.filename)
                 if info.filename in updates_by_zip_path and updates_by_zip_path[info.filename]:
                     raw = _patch_worksheet_xml(raw, updates_by_zip_path[info.filename])
-                zout.writestr(info, raw)
+                    clean_info = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+                    clean_info.compress_type = zipfile.ZIP_DEFLATED
+                    zout.writestr(clean_info, raw)
+                else:
+                    clean_info = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+                    clean_info.compress_type = info.compress_type
+                    zout.writestr(clean_info, raw)
         return out_buf.getvalue()
 
 
