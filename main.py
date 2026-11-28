@@ -363,36 +363,225 @@ def get_referral_info(user=Depends(get_current_user)):
     }
 
 
+_TTS_CACHE: Dict[str, tuple] = {}
+
+
+def _pcm_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 24000, channels: int = 1, sampwidth: int = 2) -> bytes:
+    import wave
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(sampwidth)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
 @app.get("/api/tts/arabic-male")
 async def tts_arabic_male(text: str):
     """
-    Generates a natural, non-robotic human Arabic MALE voice MP3 using Microsoft Edge Neural TTS
-    (Algerian Male 'ar-DZ-IsmaelNeural' with Saudi Male 'ar-SA-HamedNeural' fallback).
+    Generates a natural, non-robotic human Arabic MALE voice audio:
+    1. Google Gemini 2.5 Flash Neural TTS ('Charon' deep male voice -> WAV, works reliably on Render!)
+    2. Microsoft Edge Neural TTS ('ar-DZ-IsmaelNeural' / 'ar-SA-HamedNeural' -> MP3)
     """
     phrase = (text or "").strip()[:300]
     if not phrase:
         raise HTTPException(status_code=400, detail="النص فارغ")
+
+    cached = _TTS_CACHE.get(phrase)
+    if cached:
+        audio_bytes, media_type = cached
+        return Response(
+            content=audio_bytes,
+            media_type=media_type,
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    # 1. Primary: Google Gemini 2.5 Flash Neural TTS (Real Human Male Voice 'Charon')
+    gemini_keys = [
+        k.strip()
+        for k in (
+            os.getenv("GEMINI_API_KEYS", "") + "," + os.getenv("GEMINI_API_KEY", "")
+        ).split(",")
+        if k.strip()
+    ]
+    if gemini_keys:
+        import httpx
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {
+                            "text": f"اقرأ العبارة التالية بصوت رجل عربي جزائري دافئ وواضح وطبيعي دون إضافة أي كلمة أخرى:\n{phrase}"
+                        }
+                    ]
+                }
+            ],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {"voiceName": "Charon"}
+                    }
+                },
+            },
+        }
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            for gkey in gemini_keys[:3]:
+                try:
+                    resp = await client.post(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key={gkey}",
+                        json=payload,
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        inline = (
+                            data.get("candidates", [{}])[0]
+                            .get("content", {})
+                            .get("parts", [{}])[0]
+                            .get("inlineData", {})
+                        )
+                        b64_audio = inline.get("data", "")
+                        if b64_audio:
+                            raw = base64.b64decode(b64_audio)
+                            mime = str(inline.get("mimeType", "")).lower()
+                            if "l16" in mime or "pcm" in mime or not mime.startswith("audio/wav"):
+                                wav_bytes = _pcm_to_wav_bytes(raw, sample_rate=24000)
+                                media_type = "audio/wav"
+                            else:
+                                wav_bytes = raw
+                                media_type = mime
+                            if len(_TTS_CACHE) > 120:
+                                _TTS_CACHE.clear()
+                            _TTS_CACHE[phrase] = (wav_bytes, media_type)
+                            return Response(
+                                content=wav_bytes,
+                                media_type=media_type,
+                                headers={"Cache-Control": "public, max-age=86400"},
+                            )
+                except Exception:
+                    continue
+
+    # 2. Secondary Fallback: Microsoft Edge Neural TTS (Algerian Male 'ar-DZ-IsmaelNeural')
     try:
         import edge_tts
+        for voice in ("ar-DZ-IsmaelNeural", "ar-SA-HamedNeural", "ar-EG-ShakirNeural"):
+            try:
+                communicate = edge_tts.Communicate(phrase, voice=voice, rate="-4%", pitch="-2Hz")
+                chunks = bytearray()
+                async for chunk in communicate.stream():
+                    if chunk.get("type") == "audio":
+                        chunks.extend(chunk["data"])
+                if len(chunks) > 500:
+                    mp3_bytes = bytes(chunks)
+                    if len(_TTS_CACHE) > 120:
+                        _TTS_CACHE.clear()
+                    _TTS_CACHE[phrase] = (mp3_bytes, "audio/mpeg")
+                    return Response(
+                        content=mp3_bytes,
+                        media_type="audio/mpeg",
+                        headers={"Cache-Control": "public, max-age=86400"},
+                    )
+            except Exception:
+                continue
     except Exception:
-        raise HTTPException(status_code=503, detail="edge-tts غير مثبت")
+        pass
 
-    for voice in ("ar-DZ-IsmaelNeural", "ar-SA-HamedNeural", "ar-EG-ShakirNeural"):
-        try:
-            communicate = edge_tts.Communicate(phrase, voice=voice, rate="-4%", pitch="-2Hz")
-            chunks = bytearray()
-            async for chunk in communicate.stream():
-                if chunk.get("type") == "audio":
-                    chunks.extend(chunk["data"])
-            if len(chunks) > 500:
-                return Response(
-                    content=bytes(chunks),
-                    media_type="audio/mpeg",
-                    headers={"Cache-Control": "public, max-age=86400"},
-                )
-        except Exception:
-            continue
     raise HTTPException(status_code=503, detail="تعذر توليد الصوت العربي حالياً")
+
+
+@app.post("/api/voice/transcribe")
+async def transcribe_voice_arabic(
+    audio: UploadFile = File(...),
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    """
+    Universal Arabic Speech-to-Text for Android WebView & all browsers!
+    Uses Groq Whisper (whisper-large-v3-turbo) for ultra-fast Algerian Arabic grade dictation.
+    """
+    audio_bytes = await audio.read()
+    if not audio_bytes or len(audio_bytes) < 200:
+        raise HTTPException(status_code=400, detail="التسجيل الصوتي قصير جداً أو فارغ")
+
+    groq_keys = [
+        k.strip()
+        for k in (
+            os.getenv("GROQ_API_KEYS", "") + "," + os.getenv("GROQ_API_KEY", "")
+        ).split(",")
+        if k.strip()
+    ]
+    filename = audio.filename or "grades.webm"
+    content_type = audio.content_type or "audio/webm"
+
+    import httpx
+    if groq_keys:
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            for gkey in groq_keys[:3]:
+                try:
+                    resp = await client.post(
+                        "https://api.groq.com/openai/v1/audio/transcriptions",
+                        headers={"Authorization": f"Bearer {gkey}"},
+                        files={"file": (filename, audio_bytes, content_type)},
+                        data={
+                            "model": "whisper-large-v3-turbo",
+                            "language": "ar",
+                            "prompt": "علامات تلاميذ جزائريين من 0 إلى 20 مثل: 15، 14.5، 16 ونصف، غائب، معفى",
+                            "response_format": "json",
+                        },
+                    )
+                    if resp.status_code == 200:
+                        text = (resp.json().get("text") or "").strip()
+                        return {"transcript": text, "provider": "groq_whisper"}
+                except Exception:
+                    continue
+
+    # Fallback: Gemini multimodal audio transcription
+    gemini_keys = [
+        k.strip()
+        for k in (
+            os.getenv("GEMINI_API_KEYS", "") + "," + os.getenv("GEMINI_API_KEY", "")
+        ).split(",")
+        if k.strip()
+    ]
+    if gemini_keys:
+        b64_audio = base64.b64encode(audio_bytes).decode("ascii")
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            for gkey in gemini_keys[:3]:
+                try:
+                    resp = await client.post(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gkey}",
+                        json={
+                            "contents": [
+                                {
+                                    "parts": [
+                                        {
+                                            "inline_data": {
+                                                "mime_type": content_type,
+                                                "data": b64_audio,
+                                            }
+                                        },
+                                        {
+                                            "text": "اكتب بدقة الأرقام والعلامات العربية المنطوقة في هذا الصوت فقط (مثال: 15 14.5 16 أو غائب)، دون أي شرح."
+                                        },
+                                    ]
+                                }
+                            ]
+                        },
+                    )
+                    if resp.status_code == 200:
+                        text = (
+                            resp.json()
+                            .get("candidates", [{}])[0]
+                            .get("content", {})
+                            .get("parts", [{}])[0]
+                            .get("text", "")
+                            .strip()
+                        )
+                        return {"transcript": text, "provider": "gemini_audio"}
+                except Exception:
+                    continue
+
+    raise HTTPException(status_code=503, detail="تعذر تفريغ الصوت حالياً")
 
 
 # ---------- Auth Routes ----------
