@@ -108,8 +108,8 @@ def seed_default_admin():
                 "UPDATE users SET role = 'admin', is_active = 1, plan = 'lifetime', scan_quota = 999999 WHERE id = ?",
                 (owner["id"],),
             )
-        # Upgrade any existing free trial accounts with old 3-trial limit to 7 free trials
-        conn.execute("UPDATE users SET scan_quota = 7 WHERE plan = 'free' AND role != 'admin' AND scan_quota = 3")
+        # Upgrade all existing free trial accounts with < 20 trials to 20 free trials
+        conn.execute("UPDATE users SET scan_quota = 20 WHERE plan = 'free' AND role != 'admin' AND scan_quota < 20")
 
 
 init_db()
@@ -597,7 +597,7 @@ def register(req: RegisterRequest):
         cur = conn.execute(
             """
             INSERT INTO users (full_name, email, password_hash, phone, school_name, wilaya, level, subject, role, is_active, plan, scan_quota)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'teacher', 1, 'free', 7)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'teacher', 1, 'free', 20)
             """,
             (
                 req.full_name.strip(),
@@ -695,7 +695,7 @@ async def google_login(req: GoogleAuthRequest):
             is_owner = email == OWNER_ADMIN_EMAIL
             role = "admin" if is_owner else "teacher"
             plan = "lifetime" if is_owner else "free"
-            quota = 999999 if is_owner else 7
+            quota = 999999 if is_owner else 20
             cur = conn.execute(
                 """
                 INSERT INTO users (full_name, email, password_hash, phone, school_name, wilaya, level, subject, role, is_active, plan, scan_quota)
@@ -2921,10 +2921,10 @@ def ensure_trial_available(user: Dict[str, Any]):
             except ValueError:
                 pass
         return
-    # Free user: enforce 7 free trials (or current scan_quota); admin is always unlimited
+    # Free user: enforce 20 free trials (or current scan_quota); admin is always unlimited
     if user.get("role") == "admin":
         return
-    quota = int(user.get("scan_quota") or 7)
+    quota = int(user.get("scan_quota") or 20)
     used = int(user.get("scans_used") or 0)
     if used >= quota:
         raise HTTPException(
@@ -2960,7 +2960,7 @@ def get_billing_info(user=Depends(get_current_user)):
             ).fetchall()
         ]
     plan = urow["plan"] if urow else "free"
-    quota = int(urow["scan_quota"] or 7) if urow else 7
+    quota = int(urow["scan_quota"] or 20) if urow else 20
     used = int(urow["scans_used"] or 0) if urow else 0
     remaining = max(0, quota - used) if plan == "free" else 999999
     return {

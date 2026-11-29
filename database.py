@@ -147,7 +147,7 @@ def init_db():
                 role TEXT NOT NULL DEFAULT 'teacher',
                 is_active INTEGER NOT NULL DEFAULT 1,
                 plan TEXT NOT NULL DEFAULT 'free',
-                scan_quota INTEGER NOT NULL DEFAULT 7,
+                scan_quota INTEGER NOT NULL DEFAULT 20,
                 scans_used INTEGER NOT NULL DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
@@ -348,7 +348,7 @@ def init_db():
             ("role", "TEXT NOT NULL DEFAULT 'teacher'"),
             ("is_active", "INTEGER NOT NULL DEFAULT 1"),
             ("plan", "TEXT NOT NULL DEFAULT 'free'"),
-            ("scan_quota", "INTEGER NOT NULL DEFAULT 7"),
+            ("scan_quota", "INTEGER NOT NULL DEFAULT 20"),
             ("scans_used", "INTEGER NOT NULL DEFAULT 0"),
             ("plan_expires_at", "TEXT DEFAULT ''"),
             ("referral_code", "TEXT DEFAULT ''"),
