@@ -357,7 +357,7 @@ def get_referral_info(user=Depends(get_current_user)):
         count = int(row["rc"]) if row else 0
     return {
         "referral_code": code,
-        "referral_url": f"https://alfateh.iiwjhsai.org/?ref={code}",
+        "referral_url": f"https://fathamohamed.com/?ref={code}",
         "referral_count": count,
         "bonus_scans_earned": count * 3,
     }
