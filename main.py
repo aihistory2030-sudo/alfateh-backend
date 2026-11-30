@@ -573,7 +573,7 @@ async def transcribe_voice_arabic(
                 except Exception:
                     continue
 
-    # Fallback: Gemini multimodal audio transcription
+    # Fallback: Gemini multimodal audio transcription (uses live-verified flash-lite-latest!)
     gemini_keys = [
         k.strip()
         for k in (
@@ -583,41 +583,44 @@ async def transcribe_voice_arabic(
     ]
     if gemini_keys:
         b64_audio = base64.b64encode(audio_bytes).decode("ascii")
-        async with httpx.AsyncClient(timeout=25.0) as client:
+        clean_mime = (content_type.split(";")[0].strip() if content_type else "") or "audio/webm"
+        async with httpx.AsyncClient(timeout=20.0) as client:
             for gkey in gemini_keys[:3]:
-                try:
-                    resp = await client.post(
-                        f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gkey}",
-                        json={
-                            "contents": [
-                                {
-                                    "parts": [
-                                        {
-                                            "inline_data": {
-                                                "mime_type": content_type,
-                                                "data": b64_audio,
-                                            }
-                                        },
-                                        {
-                                            "text": "اكتب بدقة الأرقام والعلامات العربية المنطوقة في هذا الصوت فقط (مثال: 15 14.5 16 أو غائب)، دون أي شرح."
-                                        },
-                                    ]
-                                }
-                            ]
-                        },
-                    )
-                    if resp.status_code == 200:
-                        text = (
-                            resp.json()
-                            .get("candidates", [{}])[0]
-                            .get("content", {})
-                            .get("parts", [{}])[0]
-                            .get("text", "")
-                            .strip()
+                for gmodel in ("gemini-flash-lite-latest", "gemini-flash-latest"):
+                    try:
+                        resp = await client.post(
+                            f"https://generativelanguage.googleapis.com/v1beta/models/{gmodel}:generateContent?key={gkey}",
+                            json={
+                                "contents": [
+                                    {
+                                        "parts": [
+                                            {
+                                                "inline_data": {
+                                                    "mime_type": clean_mime,
+                                                    "data": b64_audio,
+                                                }
+                                            },
+                                            {
+                                                "text": "استمع جيداً للأستاذ الجزائري وهو يملي علامات تلميذ (من 0 إلى 20 بالعربية الفصحى أو الدارجة الجزائرية مثل: أربعة عشر، خمسطاش ونص، 16، غائب، معفى). اكتب الأرقام المنطوقة فقط مفصولة بمسافة (مثال: 14 15.5 16) بدون أي كلام إضافي أو شرح."
+                                            },
+                                        ]
+                                    }
+                                ],
+                                "generationConfig": {"temperature": 0.0},
+                            },
                         )
-                        return {"transcript": text, "provider": "gemini_audio"}
-                except Exception:
-                    continue
+                        if resp.status_code == 200:
+                            text = (
+                                resp.json()
+                                .get("candidates", [{}])[0]
+                                .get("content", {})
+                                .get("parts", [{}])[0]
+                                .get("text", "")
+                                .strip()
+                            )
+                            return {"transcript": text, "provider": f"gemini_audio:{gmodel}"}
+                    except Exception:
+                        continue
 
     raise HTTPException(status_code=503, detail="تعذر تفريغ الصوت حالياً")
 
