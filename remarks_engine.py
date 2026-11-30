@@ -62,13 +62,16 @@ def compute_student_average(
     has_test2: bool = True,
 ) -> Optional[float]:
     """
-    Official Algerian Ministry of National Education average calculation:
-    - Primary (/10): simple average of filled grades.
-    - Middle School (/20) — Official Ministerial Circular:
+    Official Algerian Ministry of National Education Circular 522/2026 (24 Oct 2026 — 2026/2027):
+    - Primary (/10): (التقييم المستمر + الاختبار) / 2 (or continuous-only / exam-only filled value).
+    - Middle School (/20):
         معدل التقييم المستمر (م.ت.م) = (معدل تقييم النشاطات + علامة الفرض) / 2
         المعدل الفصلي للمادة (م.ف.م.ت) = (م.ت.م + علامة الاختبار * 2) / 3
     - High School (/20):
-        (التقويم + معدل الفروض + الاختبار * 2) / 4
+        * Languages (التعبير الشفوي) & Practical Sciences (الأعمال التطبيقية):
+          (التقييم المستمر + الفرض + الشفوي/الأعمال التطبيقية + الاختبار * 2) / 5
+        * Other subjects (standard):
+          (التقييم المستمر + الفرض + الاختبار * 2) / 4
     """
     ev, _ = parse_grade_value(eval_grade, max_grade)
     t1, _ = parse_grade_value(test1_grade, max_grade)
@@ -76,16 +79,17 @@ def compute_student_average(
     ex, _ = parse_grade_value(exam_grade, max_grade)
 
     if level == "primary" or max_grade <= 10.0:
-        nums = [x for x in (ev, t1, t2, ex) if x is not None]
+        nums = [x for x in (ev, ex) if x is not None]
+        if not nums:
+            nums = [x for x in (t1, t2) if x is not None]
         if not nums:
             return None
         return round(sum(nums) / len(nums), 2)
 
-    tests = [x for x in (t1, t2) if x is not None]
-    test_avg = (sum(tests) / len(tests)) if tests else None
-
-    # Official Middle School Formula (مرحلة التعليم المتوسط)
+    # Official Middle School Formula (مرحلة التعليم المتوسط — المنشور 522/2026)
     if level == "middle":
+        tests = [x for x in (t1, t2) if x is not None]
+        test_avg = (sum(tests) / len(tests)) if tests else None
         if ev is not None and test_avg is not None:
             mtm = (ev + test_avg) / 2.0
         elif ev is not None:
@@ -103,18 +107,26 @@ def compute_student_average(
             return round(mtm, 2)
         return None
 
-    # High school formula
-    if ev is not None and test_avg is not None and ex is not None:
-        return round((ev + test_avg + ex * 2.0) / 4.0, 2)
-    if test_avg is not None and ex is not None:
-        return round((test_avg + ex * 2.0) / 3.0, 2)
-    if ev is not None and ex is not None:
-        return round((ev + ex * 2.0) / 3.0, 2)
+    # Official High School Formula (مرحلة التعليم الثانوي العام والتكنولوجي — المنشور 522/2026)
+    # test2_grade represents التعبير الشفوي (Languages) or الأعمال التطبيقية (Practical Sciences)
+    weighted_sum = 0.0
+    total_weight = 0.0
+    if ev is not None:
+        weighted_sum += ev
+        total_weight += 1.0
+    if t1 is not None:
+        weighted_sum += t1
+        total_weight += 1.0
+    if has_test2 and t2 is not None:
+        weighted_sum += t2
+        total_weight += 1.0
+    if ex is not None:
+        weighted_sum += ex * 2.0
+        total_weight += 2.0
 
-    nums = [x for x in (ev, test_avg, ex) if x is not None]
-    if not nums:
+    if total_weight == 0.0:
         return None
-    return round(sum(nums) / len(nums), 2)
+    return round(weighted_sum / total_weight, 2)
 
 
 def generate_remark(average: Optional[float], max_grade: float = 20.0) -> str:

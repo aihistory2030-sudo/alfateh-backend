@@ -8,10 +8,12 @@ truststore.inject_into_ssl()
 import bcrypt
 import jwt
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel
+import time as _time
+from collections import defaultdict as _defaultdict
 
 from analytics_engine import compute_class_analytics
 from database import DB_BACKEND, UPLOAD_DIR, get_db, init_db
@@ -38,6 +40,7 @@ from remarks_engine import compute_student_average, generate_remark, parse_grade
 from exam_builder_engine import generate_bem_exam, export_bem_exam_docx
 from active_learning_engine import generate_active_learning_strategies
 from lesson_plan_engine import generate_lesson_plan, export_lesson_plan_docx
+from timetable_engine import scan_timetable_image
 
 load_dotenv()
 
@@ -53,6 +56,37 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# ---------- Security Headers & Anti-Spam Rate Limiter ----------
+_AUTH_RATE_BUCKETS: Dict[str, List[float]] = _defaultdict(list)
+
+
+def _enforce_rate_limit(request: Request, bucket: str, max_hits: int, window_seconds: int = 600):
+    fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    ip = fwd or (request.client.host if request.client else "unknown")
+    key = f"{bucket}:{ip}"
+    now = _time.time()
+    cutoff = now - window_seconds
+    hits = [t for t in _AUTH_RATE_BUCKETS.get(key, []) if t > cutoff]
+    if len(hits) >= max_hits:
+        _AUTH_RATE_BUCKETS[key] = hits
+        raise HTTPException(
+            status_code=429,
+            detail="تم تجاوز الحد المسموح من المحاولات، يرجى الانتظار بضع دقائق ثم المحاولة مجدداً.",
+        )
+    hits.append(now)
+    _AUTH_RATE_BUCKETS[key] = hits
+
+
+@app.middleware("http")
+async def _security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    if request.url.path.startswith("/api/auth") or request.url.path.startswith("/api/admin"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 USER_PUBLIC_COLS = (
@@ -401,7 +435,32 @@ async def tts_arabic_male(text: str):
             headers={"Cache-Control": "public, max-age=86400"},
         )
 
-    # 1. Primary: Google Gemini 2.5 Flash Neural TTS (Real Human Male Voice 'Charon')
+    # 1. Primary: Microsoft Edge Neural TTS (Free Unlimited Arabic Male: ar-DZ-IsmaelNeural / ar-SA-HamedNeural)
+    try:
+        import edge_tts
+        for voice in ("ar-DZ-IsmaelNeural", "ar-SA-HamedNeural", "ar-EG-ShakirNeural"):
+            try:
+                communicate = edge_tts.Communicate(phrase, voice=voice, rate="-4%", pitch="-2Hz")
+                chunks = bytearray()
+                async for chunk in communicate.stream():
+                    if chunk.get("type") == "audio":
+                        chunks.extend(chunk["data"])
+                if len(chunks) > 500:
+                    mp3_bytes = bytes(chunks)
+                    if len(_TTS_CACHE) >= 300:
+                        _TTS_CACHE.pop(next(iter(_TTS_CACHE)), None)
+                    _TTS_CACHE[phrase] = (mp3_bytes, "audio/mpeg")
+                    return Response(
+                        content=mp3_bytes,
+                        media_type="audio/mpeg",
+                        headers={"Cache-Control": "public, max-age=86400"},
+                    )
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    # 2. Secondary Fallback: Google Gemini 2.5 Flash Neural TTS (Real Human Male Voice 'Charon')
     gemini_keys = [
         k.strip()
         for k in (
@@ -465,31 +524,6 @@ async def tts_arabic_male(text: str):
                             )
                 except Exception:
                     continue
-
-    # 2. Secondary Fallback: Microsoft Edge Neural TTS (Algerian Male 'ar-DZ-IsmaelNeural')
-    try:
-        import edge_tts
-        for voice in ("ar-DZ-IsmaelNeural", "ar-SA-HamedNeural", "ar-EG-ShakirNeural"):
-            try:
-                communicate = edge_tts.Communicate(phrase, voice=voice, rate="-4%", pitch="-2Hz")
-                chunks = bytearray()
-                async for chunk in communicate.stream():
-                    if chunk.get("type") == "audio":
-                        chunks.extend(chunk["data"])
-                if len(chunks) > 500:
-                    mp3_bytes = bytes(chunks)
-                    if len(_TTS_CACHE) > 120:
-                        _TTS_CACHE.clear()
-                    _TTS_CACHE[phrase] = (mp3_bytes, "audio/mpeg")
-                    return Response(
-                        content=mp3_bytes,
-                        media_type="audio/mpeg",
-                        headers={"Cache-Control": "public, max-age=86400"},
-                    )
-            except Exception:
-                continue
-    except Exception:
-        pass
 
     raise HTTPException(status_code=503, detail="تعذر توليد الصوت العربي حالياً")
 
@@ -635,7 +669,8 @@ def get_math_captcha():
 
 # ---------- Auth Routes ----------
 @app.post("/api/auth/register")
-def register(req: RegisterRequest):
+def register(req: RegisterRequest, request: Request):
+    _enforce_rate_limit(request, "register", max_hits=8, window_seconds=600)
     _verify_math_captcha(req.captcha_token, req.captcha_answer)
     email = req.email.strip().lower()
     if not re.match(r"^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$", email):
@@ -681,7 +716,8 @@ def register(req: RegisterRequest):
 
 
 @app.post("/api/auth/login")
-def login(req: LoginRequest):
+def login(req: LoginRequest, request: Request):
+    _enforce_rate_limit(request, "login", max_hits=25, window_seconds=600)
     _verify_math_captcha(req.captcha_token, req.captcha_answer)
     email = req.email.strip().lower()
     with get_db() as conn:
@@ -2898,49 +2934,49 @@ async def api_generate_active_learning(
 
 # ---------- Paid Subscriptions (3 Free Trials + 3 BaridiMob Packages) ----------
 BILLING_PLANS: Dict[str, Dict[str, Any]] = {
+    "monthly": {
+        "key": "monthly",
+        "name": "الباقة الشهرية",
+        "price_dzd": 1000,
+        "duration_label": "لمدة شهر واحد (30 يوماً)",
+        "duration_days": 30,
+        "quota": 3000,
+        "badge": "مرنة ومناسبة للشهر",
+        "features": [
+            "مسح كشوف النقاط بالكاميرا وحقن إكسل الرقمنة بلا قيود",
+            "الإملاء الصوتي للنقاط وتعبئة التقديرات تلقائياً",
+            "وضع الحصة الآن، حضور QR، والكراس اليومي الرسمي",
+            "الاستراتيجيات التفاعلية الـ 6 ومولّد الفروض والاختبارات",
+        ],
+    },
     "term": {
         "key": "term",
         "name": "الباقة الفصلية",
-        "price_dzd": 1000,
-        "duration_label": "فصل دراسي كامل (4 أشهر)",
-        "duration_days": 120,
-        "quota": 5000,
-        "badge": "اقتصادية للفصل",
+        "price_dzd": 2000,
+        "duration_label": "لمدة فصل دراسي (3 أشهر)",
+        "duration_days": 90,
+        "quota": 12000,
+        "badge": "توفير 33% للفصل",
         "features": [
-            "تصحيح أوراق التلاميذ بالقلم الأحمر والتبرير بلا قيود",
-            "مسح كشوف النقاط بالكاميرا وحقن إكسل الرقمنة",
-            "مولّد مواضيع البيام (BEM) وتصدير Word",
-            "مولّد استراتيجيات التعلم النشط والملصقات",
+            "جميع خصائص المنصة مفتوحة طوال الفصل الدراسي",
+            "محاضر مجالس الأقسام وخطط المعالجة البيداغوجية (Word/PDF)",
+            "المصحح الآلي للأوراق ومولّد المواضيع مع التصحيح النموذجي",
+            "شهادات التقدير، استدعاءات الأولياء، والنسخ الاحتياطي",
         ],
     },
     "annual": {
         "key": "annual",
         "name": "الباقة السنوية",
         "price_dzd": 3000,
-        "duration_label": "سنة دراسية كاملة (12 شهراً)",
+        "duration_label": "لمدة سنة دراسية كاملة (12 شهراً)",
         "duration_days": 365,
-        "quota": 25000,
-        "badge": "الأكثر اختياراً ⭐",
+        "quota": 50000,
+        "badge": "الأكثر اختياراً • وفّر 75% ⭐",
         "features": [
-            "جميع خصائص المنصة مفتوحة طوال السنة الدراسية",
-            "متابعة الفصول الثلاثة والمعدل السنوي (م.س)",
-            "خريطة الأخطاء الشائعة وحصص المعالجة البيداغوجية",
-            "الشهادات، محاضر مجالس الأقسام، والنسخ الاحتياطي",
-        ],
-    },
-    "lifetime": {
-        "key": "lifetime",
-        "name": "الباقة المفتوحة",
-        "price_dzd": 5000,
-        "duration_label": "اشتراك مفتوح مدى الحياة بدون تجديد",
-        "duration_days": 0,
-        "quota": 999999,
-        "badge": "الأفضل قيمة 👑",
-        "features": [
-            "وصول دائم ومفتوح لجميع الخصائص والتحديثات المستقبلية",
-            "رصيد غير محدود للمصحح الآلي ومولّد المواضيع والتعلم النشط",
-            "أولوية الدعم الفني المباشر في منصة الفاتح",
-            "دفع لمرة واحدة فقط دون أي اشتراك متكرر",
+            "وصول كامل وغير محدود طوال السنة الدراسية (أقل من 250 دج/شهر)",
+            "متابعة وتقارير مقارنة الفصول الثلاثة والمعدل السنوي (م.س)",
+            "جميع التحديثات المستقبلية والميزات الجديدة مجاناً طوال السنة",
+            "أولوية الدعم الفني المباشر والمزامنة المشفّرة بين أجهزتك",
         ],
     },
 }
@@ -2965,7 +3001,7 @@ def ensure_trial_available(user: Dict[str, Any]):
     if user.get("role") == "admin":
         return
     plan = user.get("plan") or "free"
-    if plan in ("term", "annual", "lifetime", "pro", "school"):
+    if plan in ("monthly", "term", "annual", "lifetime", "pro", "school"):
         with get_db() as conn:
             row = conn.execute("SELECT plan_expires_at FROM users WHERE id = ?", (user["id"],)).fetchone()
             exp = (row["plan_expires_at"] if row else "") or ""
@@ -3075,6 +3111,9 @@ async def submit_baridimob_payment(
             ),
         )
         req_id = cur.lastrowid
+    _notify_admin_telegram(
+        f"💳 وصل اشتراك جديد (BaridiMob) #{req_id}\nالأستاذ: {user.get('full_name')} ({user.get('email')})\nالباقة: {plan_info['name']} — {plan_info['price_dzd']} دج\nملاحظة: {reference_note.strip() or '—'}"
+    )
     return {
         "id": req_id,
         "status": "pending",
@@ -3708,6 +3747,171 @@ def api_export_lesson_plan_docx(
             "Content-Disposition": f"attachment; filename=\"lesson_plan.docx\"; filename*=UTF-8''{encoded_name}"
         },
     )
+
+
+class TeacherFeedbackRequest(BaseModel):
+    category: str = "feature"
+    message: str
+    page_context: str = "/"
+
+
+class FeedbackStatusUpdate(BaseModel):
+    status: str = "resolved"
+
+
+def _notify_admin_telegram(text: str):
+    """Optional instant Telegram alert for admin when bot token + chat id are configured."""
+    bot_token = os.getenv("ADMIN_TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("ADMIN_TELEGRAM_CHAT_ID", "").strip()
+    if not bot_token or not chat_id:
+        return
+    try:
+        import urllib.request as _ureq
+        payload = json.dumps({"chat_id": chat_id, "text": text[:3800]}).encode("utf-8")
+        req = _ureq.Request(
+            f"https://api.telegram.org/bot{bot_token}/sendMessage",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        _ureq.urlopen(req, timeout=5)
+    except Exception:
+        pass
+
+
+@app.post("/api/feedback")
+def submit_teacher_feedback(
+    body: TeacherFeedbackRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    msg = (body.message or "").strip()
+    if len(msg) < 3:
+        raise HTTPException(status_code=400, detail="الرسالة قصيرة جداً")
+    cat = (body.category or "feature").strip()[:40]
+    ctx = (body.page_context or "/").strip()[:120]
+    with get_db() as conn:
+        cur = conn.execute(
+            "INSERT INTO teacher_feedback (user_id, category, message, page_context, status) VALUES (?, ?, ?, ?, 'new')",
+            (user["id"], cat, msg[:2000], ctx),
+        )
+        fid = cur.lastrowid
+    _notify_admin_telegram(
+        f"💬 ملاحظة جديدة في منصة الفاتح ({cat})\nالأستاذ: {user.get('full_name')} ({user.get('email')})\nالرسالة: {msg[:600]}"
+    )
+    return {"ok": True, "id": fid}
+
+
+@app.get("/api/admin/feedback")
+def admin_list_feedback(admin: Dict[str, Any] = Depends(require_admin)):
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT f.id, f.user_id, f.category, f.message, f.page_context, f.status, f.created_at,
+                   u.full_name, u.email, u.wilaya
+            FROM teacher_feedback f
+            JOIN users u ON u.id = f.user_id
+            ORDER BY f.id DESC
+            LIMIT 200
+            """
+        ).fetchall()
+    return {"items": [dict(r) for r in rows]}
+
+
+@app.patch("/api/admin/feedback/{feedback_id}")
+def admin_update_feedback_status(
+    feedback_id: int,
+    body: FeedbackStatusUpdate,
+    admin: Dict[str, Any] = Depends(require_admin),
+):
+    st = "resolved" if body.status == "resolved" else "new"
+    with get_db() as conn:
+        conn.execute("UPDATE teacher_feedback SET status = ? WHERE id = ?", (st, feedback_id))
+    return {"ok": True}
+
+
+# ---------- End-to-End Encrypted Ephemeral Device Sync Relay (Phone <-> PC) ----------
+_SYNC_RELAY_STORE: Dict[str, tuple] = {}  # code -> (expires_ts, ciphertext_str)
+_SYNC_TTL_SECONDS = 15 * 60
+
+
+class SyncPushRequest(BaseModel):
+    payload: str
+
+
+def _purge_expired_syncs():
+    now = _time.time()
+    expired = [k for k, (exp, _) in _SYNC_RELAY_STORE.items() if exp <= now]
+    for k in expired:
+        _SYNC_RELAY_STORE.pop(k, None)
+
+
+@app.post("/api/sync/push")
+def sync_push_encrypted(body: SyncPushRequest, request: Request):
+    _enforce_rate_limit(request, "sync_push", max_hits=15, window_seconds=600)
+    _purge_expired_syncs()
+    if not body.payload or len(body.payload) > 8_000_000:
+        raise HTTPException(status_code=400, detail="حجم النسخة المشفرة غير صالح (الحد الأقصى 8 ميغابايت).")
+    if len(_SYNC_RELAY_STORE) > 200:
+        _SYNC_RELAY_STORE.pop(next(iter(_SYNC_RELAY_STORE)), None)
+    code = uuid.uuid4().hex[:6].upper()
+    _SYNC_RELAY_STORE[code] = (_time.time() + _SYNC_TTL_SECONDS, body.payload)
+    return {"code": code, "expires_in_min": 15}
+
+
+@app.get("/api/sync/pull/{code}")
+def sync_pull_encrypted(code: str, request: Request):
+    _enforce_rate_limit(request, "sync_pull", max_hits=25, window_seconds=600)
+    _purge_expired_syncs()
+    key = (code or "").strip().upper()
+    item = _SYNC_RELAY_STORE.pop(key, None)
+    if not item or item[0] <= _time.time():
+        raise HTTPException(status_code=404, detail="رمز النقل غير صالح أو منتهي الصلاحية.")
+    return {"payload": item[1]}
+
+
+# ---------- Teacher Contributor Rewards (+10 Bonus Scans on Approved Memo/Exam) ----------
+class ContributorRewardRequest(BaseModel):
+    user_id: int
+    bonus_scans: int = 10
+    reason: str = "مساهمة في بنك المذكرات والمواضيع"
+
+
+@app.post("/api/admin/contributor-reward")
+def admin_award_contributor(
+    body: ContributorRewardRequest,
+    admin: Dict[str, Any] = Depends(require_admin),
+):
+    bonus = max(1, min(100, int(body.bonus_scans or 10)))
+    with get_db() as conn:
+        u = conn.execute("SELECT id, full_name, email, scan_quota FROM users WHERE id = ?", (body.user_id,)).fetchone()
+        if not u:
+            raise HTTPException(status_code=404, detail="المستخدم غير موجود")
+        new_quota = int(u["scan_quota"] or 20) + bonus
+        conn.execute("UPDATE users SET scan_quota = ? WHERE id = ?", (new_quota, body.user_id))
+    _notify_admin_telegram(
+        f"🎁 مكافأة مساهم: تم منح +{bonus} رصيد مسح للأستاذ {u['full_name']} ({u['email']}) — السبب: {body.reason}"
+    )
+    return {"ok": True, "user_id": body.user_id, "new_scan_quota": new_quota, "bonus_added": bonus}
+
+
+# ---------- AI Camera / Image Timetable Scanner (جدول استعمال الزمن للأستاذ) ----------
+@app.post("/api/timetable/scan")
+async def api_scan_timetable(
+    image: UploadFile = File(...),
+    x_gemini_key: Optional[str] = Header(default=None),
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    raw = await image.read()
+    if not raw or len(raw) > 15 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="يرجى رفع صورة صالحة لجدول استعمال الزمن (أقل من 15 ميغا).")
+    api_key = (x_gemini_key or "").strip() or None
+    try:
+        result = await scan_timetable_image(raw, api_key_override=api_key)
+        return result
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"تعذر تحليل صورة جدول استعمال الزمن: {exc}")
 
 
 # ---------- Serve Static Frontend on cPanel Passenger (when deployed on alfateh.iiwjhsai.org) ----------

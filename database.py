@@ -340,6 +340,17 @@ def init_db():
                 used_at TIMESTAMP,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
+
+            CREATE TABLE IF NOT EXISTS teacher_feedback (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                category TEXT NOT NULL DEFAULT 'feature',
+                message TEXT NOT NULL,
+                page_context TEXT DEFAULT '/',
+                status TEXT NOT NULL DEFAULT 'new',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
         """)
         # Safe migration for existing databases
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(classes)").fetchall()]
