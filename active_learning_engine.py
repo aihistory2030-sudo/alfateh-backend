@@ -423,6 +423,8 @@ async def generate_active_learning_strategies(
    - خطوات التطبيق العملية المرقّمة (4 إلى 5 خطوات واضحة).
    - **مثال تطبيقي حقيقي ومفصّل** على نفس العنصر ({lesson_element}) والمنتج ({target_product}) في مادة ({subject}).
    - نصيحة ذهبية للأستاذ لإدارة الصف.
+   - **سؤال تقويم تكويني فوري (`assessment_check`)** مع إجابته النموذجية المختصرة ليتأكد الأستاذ من تحقق الكفاءة في آخر النشاط.
+   - **تكييف للفروق الفردية (`differentiation_tip`)**: كيف يدعم الأستاذ التلميذ المتعثر ويُحفّز المتفوق داخل نفس الاستراتيجية.
    - **3 ملصقات / بطاقات جاهزة للقص والطباعة** (`printable_cards`) تحمل نصوصاً حقيقية مخصصة لهذا الدرس بالذات (وليس كلاماً عاماً!) ليطبعها الأستاذ ويضعها مباشرة على طاولات التلاميذ أو السبورة.
    - **6 قصاصات كلمات/عبارات مبعثرة للسبورة** (`scrambled_strips`): كلمات أو عبارات قصيرة (من 2 إلى 6 كلمات لكل قصاصة) مستخرجة بدقة من عنصر الدرس ({lesson_element}) ومرتبطة بالمنتج ({target_product}) ومُرتَّبة بشكل **مبعثر عمداً** حتى يطبعها الأستاذ بحجم ضخم أفقي ويعلقها على السبورة ليقوم التلاميذ بترتيبها أو تصنيفها!
 
@@ -439,6 +441,8 @@ async def generate_active_learning_strategies(
       "implementation_steps": ["1. ...", "2. ...", "3. ...", "4. ..."],
       "concrete_example": "مثال تطبيقي دقيق على عنصر الدرس والمنتج المطلوب...",
       "teacher_tips": "نصيحة عملية لإنجاح النشاط وضبط الوقت",
+      "assessment_check": "سؤال تقويم تكويني سريع + الإجابة المنتظرة...",
+      "differentiation_tip": "للمتعثر: ... | للمتفوق: ...",
       "printable_cards": [
         {{"badge": "بطاقة 1", "title": "عنوان الملصق", "content": "النص العملي المطبوع على البطاقة للتلميذ...", "color": "#0c1c3d"}},
         {{"badge": "بطاقة 2", "title": "عنوان الملصق 2", "content": "النص العملي...", "color": "#1e3a8a"}},
@@ -459,24 +463,46 @@ async def generate_active_learning_strategies(
     last_err = ""
     try:
         parsed, provider_used = await generate_text_json(
-            prompt, temperature=0.6, gemini_override=api_key, timeout=90.0
+            prompt, temperature=0.55, gemini_override=api_key, timeout=32.0
         )
-        strategies = parsed.get("strategies") or []
-        if len(strategies) >= 3:
-            return {
-                "mode": "gemini_ai",
-                "ai_provider": provider_used,
-                "meta": {
-                    "education_level": education_level,
-                    "level_label": level_label,
-                    "grade_year": grade_year,
-                    "subject": subject,
-                    "lesson_element": lesson_element,
-                    "target_product": target_product,
-                    "duration_minutes": duration_minutes,
-                },
-                "strategies": strategies[:5],
-            }
+        raw_strategies = parsed.get("strategies") or []
+        if len(raw_strategies) >= 3:
+            normalized = []
+            for st in raw_strategies[:5]:
+                if not isinstance(st, dict):
+                    continue
+                normalized.append(
+                    {
+                        "name": str(st.get("name") or "استراتيجية تعلم نشط").strip(),
+                        "category": str(st.get("category") or "تعاونية").strip(),
+                        "why_suitable": str(st.get("why_suitable") or "").strip(),
+                        "duration": str(st.get("duration") or f"{duration_minutes} دقيقة").strip(),
+                        "group_size": str(st.get("group_size") or "أفواج من 4 تلاميذ").strip(),
+                        "materials_needed": st.get("materials_needed") if isinstance(st.get("materials_needed"), list) else ["بطاقات ملونة", "أقلام"],
+                        "implementation_steps": st.get("implementation_steps") if isinstance(st.get("implementation_steps"), list) else [],
+                        "concrete_example": str(st.get("concrete_example") or "").strip(),
+                        "teacher_tips": str(st.get("teacher_tips") or "").strip(),
+                        "assessment_check": str(st.get("assessment_check") or f"اسأل تلميذين عشوائياً لتلخيص أبرز فكرة حول ({lesson_element}) في جملة واحدة.").strip(),
+                        "differentiation_tip": str(st.get("differentiation_tip") or "للمتعثر: بطاقة مساعدة بمفاتيح الإجابة | للمتفوق: تكليفه بدور المنسّق وتلخيص نتائج الفوج.").strip(),
+                        "printable_cards": st.get("printable_cards") if isinstance(st.get("printable_cards"), list) else [],
+                        "scrambled_strips": st.get("scrambled_strips") if isinstance(st.get("scrambled_strips"), list) else [],
+                    }
+                )
+            if len(normalized) >= 3:
+                return {
+                    "mode": "gemini_ai",
+                    "ai_provider": provider_used,
+                    "meta": {
+                        "education_level": education_level,
+                        "level_label": level_label,
+                        "grade_year": grade_year,
+                        "subject": subject,
+                        "lesson_element": lesson_element,
+                        "target_product": target_product,
+                        "duration_minutes": duration_minutes,
+                    },
+                    "strategies": normalized,
+                }
     except Exception as e:
         last_err = str(e)
 

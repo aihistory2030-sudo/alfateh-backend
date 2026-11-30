@@ -518,28 +518,29 @@ async def generate_vision_json(
     gemini_parts: List[Dict[str, Any]],
     temperature: float = 0.1,
     gemini_override: Optional[str] = None,
-    timeout: float = 75.0,
+    timeout: float = 35.0,
 ) -> Tuple[Dict[str, Any], str]:
     """
-    Routes VISION / OCR / Exam Grading tasks with Google Gemini FIRST (best Arabic handwriting
-    accuracy, rotating multiple keys & 4 flash models), then seamlessly fails over to:
-    Groq Vision -> Mistral Pixtral -> NVIDIA NIM Vision -> OpenRouter Vision (:free) -> SambaNova Vision.
-    Returns (parsed_json_dict, provider_used_tag).
+    Routes VISION / OCR / Exam Grading tasks across live-verified fast multimodal providers
+    with strict per-provider timeouts (<=35s) so paper grading never hits Render's HTTP timeout.
+    Order: Gemini (flash-lite-latest -> flash-latest -> 2.5-flash) -> Groq Vision ->
+    Z.AI GLM-4.6V-Flash -> NVIDIA NIM Vision -> Mistral -> SiliconFlow -> OpenRouter -> SambaNova.
     """
     errors: List[str] = []
     openai_content = _gemini_parts_to_openai_content(gemini_parts)
     openai_messages = [{"role": "user", "content": openai_content}]
+    per_call_timeout = min(float(timeout), 35.0)
+    http_timeout = httpx.Timeout(connect=10.0, read=per_call_timeout, write=20.0, pool=10.0)
 
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        # 1. Google Gemini Vision (Primary — strongest Arabic handwriting + PDF support)
+    async with httpx.AsyncClient(timeout=http_timeout) as client:
+        # 1. Google Gemini Vision (Primary — fastest Arabic handwriting + native PDF support)
         gkeys = _get_gemini_keys(gemini_override)
         if gkeys:
             gemini_vision_models = [
+                "gemini-flash-lite-latest",
+                "gemini-flash-latest",
                 "gemini-2.5-flash",
                 "gemini-2.0-flash",
-                "gemini-2.0-flash-lite",
-                "gemini-flash-latest",
-                "gemini-flash-lite-latest",
             ]
             txt, used, err = await _call_gemini(
                 client, gemini_parts, gemini_vision_models, gkeys, temperature
@@ -573,24 +574,24 @@ async def generate_vision_json(
             elif err:
                 errors.append(err)
 
-        # 3. Mistral Multimodal (mistral-small-latest supports Vision + Tables)
-        mk = os.getenv("MISTRAL_API_KEY", "").strip()
-        if mk:
+        # 3. Z.AI / Zhipu GLM-4.6V-Flash Vision (FREE Vision fallback)
+        zk = os.getenv("ZAI_API_KEY", "").strip()
+        if zk:
             txt, used, err = await _call_openai_compat(
                 client,
-                "mistral",
-                "https://api.mistral.ai/v1/chat/completions",
-                mk,
-                ["mistral-small-latest", "mistral-medium-latest"],
+                "zai",
+                "https://api.z.ai/api/paas/v4/chat/completions",
+                zk,
+                ["glm-4.6v-flash"],
                 openai_messages,
                 temperature,
-                use_json_format=True,
+                use_json_format=False,
             )
             if txt:
                 try:
                     return extract_json_object(txt), used
                 except Exception as e:
-                    errors.append(f"mistral vision json: {e}")
+                    errors.append(f"zai vision json: {e}")
             elif err:
                 errors.append(err)
 
@@ -615,28 +616,28 @@ async def generate_vision_json(
             elif err:
                 errors.append(err)
 
-        # 4b. Z.AI / Zhipu GLM-4.6V-Flash Vision (FREE Vision fallback)
-        zk = os.getenv("ZAI_API_KEY", "").strip()
-        if zk:
+        # 5. Mistral Multimodal (backup — auto-skipped 10m if HTTP 402)
+        mk = os.getenv("MISTRAL_API_KEY", "").strip()
+        if mk:
             txt, used, err = await _call_openai_compat(
                 client,
-                "zai",
-                "https://api.z.ai/api/paas/v4/chat/completions",
-                zk,
-                ["glm-4.6v-flash"],
+                "mistral",
+                "https://api.mistral.ai/v1/chat/completions",
+                mk,
+                ["mistral-small-latest", "mistral-medium-latest"],
                 openai_messages,
                 temperature,
-                use_json_format=False,
+                use_json_format=True,
             )
             if txt:
                 try:
                     return extract_json_object(txt), used
                 except Exception as e:
-                    errors.append(f"zai vision json: {e}")
+                    errors.append(f"mistral vision json: {e}")
             elif err:
                 errors.append(err)
 
-        # 4c. SiliconFlow Vision (Qwen3-VL-32B-Instruct — live-verified HTTP 200 OCR beast!)
+        # 6. SiliconFlow Vision (backup — auto-skipped 10m if HTTP 402)
         sfk = os.getenv("SILICONFLOW_API_KEY", "").strip()
         if sfk:
             txt, used, err = await _call_openai_compat(

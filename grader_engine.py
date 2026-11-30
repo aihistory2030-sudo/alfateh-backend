@@ -367,6 +367,7 @@ async def evaluate_student_paper(
     education_level: str = "middle",
     grade_year: str = "",
     confirmed_sections: Optional[List[Dict[str, Any]]] = None,
+    grading_strictness: str = "balanced",
     api_key_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
@@ -437,12 +438,19 @@ async def evaluate_student_paper(
         h_pts, g_pts = get_history_geo_split(effective_level, effective_year)
         dual_rule = f"\nقاعدة رسمية ملزمة لمادة التاريخ والجغرافيا في {effective_year or level_ar}: التاريخ على {h_pts} نقطة، والجغرافيا على {g_pts} نقاط (المجموع 20 نقطة).\n"
 
+    strictness_map = {
+        "strict": "سياسة التصحيح: صارم رسمي (دقة علمية ومنهجية وإملائية كاملة، لا تُمنح العلامة الكاملة إلا للإجابة الدقيقة والمعلَّلة تماماً وفق معايير ONEC).",
+        "lenient": "سياسة التصحيح: مرن تشجيعي (ثَمِّن الفكرة الصحيحة والمعنى المقصود وامنح أنصاف وأرباع النقاط بسخاء تربوي للتلميذ الذي أظهر فهماً صحيحاً رغم أخطاء التعبير أو الإملاء).",
+        "balanced": "سياسة التصحيح: متوازن رسمي (مطابق لمعايير تصحيح شهادة التعليم المتوسط BEM والبكالوريا BAC — عادل وموضوعي مع تجزئة دقيقة بالربع 0.25).",
+    }
+    strictness_rule = f"\n{strictness_map.get((grading_strictness or 'balanced').strip().lower(), strictness_map['balanced'])}\n"
+
     prompt = f"""أنت أستاذ خبير ومصحح دقيق للفروض والاختبارات في المنظومة التربوية الجزائرية.
 الطور التعليمي: {level_ar}
 المستوى الدراسي: {effective_year or "غير محدد"}
 المادة المكتشفة: {effective_subject}
 السلم الأقصى للتنقيط: {effective_max}.
-عدد صفحات/ملفات إجابة التلميذ المرفقة: {len(student_papers)}.{dual_rule}{structure_hint}
+عدد صفحات/ملفات إجابة التلميذ المرفقة: {len(student_papers)}.{dual_rule}{strictness_rule}{structure_hint}
 
 ستصلك الملفات و/أو النصوص التالية (صور أو PDF أو Word):
 1) موضوع الفرض أو الاختبار (وقد تكون الأسئلة مطبوعة مباشرة على ورقة التلميذ).
@@ -461,7 +469,9 @@ async def evaluate_student_paper(
    - في كل فرع (`sub_answers`) وفي كل وضعية، اكتب `justification` واضحاً ومباشراً يبرر لماذا منحت تلك العلامة بالذات (ما الذي أصاب فيه التلميذ وما الذي أخطأ فيه أو نقصه).
 4. رسم الجداول:
    - إذا كانت الوضعية تحتوي على جدول (مثل جدول الهجرة أو جدول المظاهر التضاريسية أو أي جدول مقارنة/تصنيف)، أضف دائماً حقل `table_data` يحتوي على `headers` (عناوين الأعمدة)، `student_row` (ما كتبه التلميذ في كل خانة)، `model_row` (الإجابة النموذجية لكل خانة)، و `cell_scores` (التنقيط لكل خانة مثل `["1/1", "1/1", "0/1", "1/1"]`).
-5. تأكد أن مجموع نقاط الفروع يساوي `awarded_points` للوضعية، ومجموع الوضعيات يساوي `section_score`، ومجموع الأقسام يساوي `total_score` ولا يتجاوز {effective_max}.
+5. توصية المعالجة البيداغوجية الفردية (`remediation_tip`):
+   - أضف توصية عملية مختصرة (سطر إلى سطرين) تقترح فيها تمريناً أو مراجعة محددة لهذا التلميذ بناءً على أخطائه الفعلية في هذه الورقة.
+6. تأكد أن مجموع نقاط الفروع يساوي `awarded_points` للوضعية، ومجموع الوضعيات يساوي `section_score`، ومجموع الأقسام يساوي `total_score` ولا يتجاوز {effective_max}.
 
 أرجع النتيجة بصيغة JSON فقط بدون أي نص إضافي على هذا الشكل:
 {{
@@ -473,6 +483,7 @@ async def evaluate_student_paper(
   "total_score": 11.5,
   "max_score": {effective_max},
   "pedagogical_remark": "نتائج حسنة، يمكنه المزيد من التركيز في التعاريف والتعليل.",
+  "remediation_tip": "مراجعة تعريف المصطلحات الأساسية (الأنصار، الوثيقة التاريخية) عبر بطاقات مراجعة قصيرة وتدريبه على منهجية التعليل.",
   "strengths": ["تصنيف صحيح لجدول الهجرة"],
   "weaknesses": ["خلط في تعريف الأنصار"],
   "sections": [
@@ -522,10 +533,11 @@ async def evaluate_student_paper(
         )
 
     parsed, provider_used = await generate_vision_json(
-        parts, temperature=0.15, gemini_override=api_key, timeout=80.0
+        parts, temperature=0.12, gemini_override=api_key, timeout=35.0
     )
     parsed["mode"] = "gemini_ai"
     parsed["ai_provider"] = provider_used
+    parsed["grading_strictness"] = grading_strictness
     parsed["pages_count"] = len(student_papers)
     if "breakdown" in parsed and not parsed.get("sections"):
         parsed["sections"] = [{
@@ -867,7 +879,7 @@ async def regrade_single_answer(
 }}"""
 
     parsed, _provider_used = await generate_text_json(
-        prompt, temperature=0.1, gemini_override=api_key, timeout=40.0
+        prompt, temperature=0.1, gemini_override=api_key, timeout=25.0
     )
     pts = float(parsed.get("awarded_points", 0.0))
     pts = round(max(0.0, min(max_points, pts)) * 4) / 4.0

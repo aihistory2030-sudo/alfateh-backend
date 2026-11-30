@@ -1990,6 +1990,7 @@ async def grade_student_paper(
     education_level: str = Form("middle"),
     grade_year: str = Form(""),
     confirmed_rubric_json: str = Form(""),
+    grading_strictness: str = Form("balanced"),
     x_gemini_key: Optional[str] = Header(default=None),
     user=Depends(get_current_user),
 ):
@@ -2027,6 +2028,7 @@ async def grade_student_paper(
             education_level=education_level,
             grade_year=grade_year,
             confirmed_sections=confirmed_sections,
+            grading_strictness=grading_strictness,
             api_key_override=x_gemini_key,
         )
     except Exception as e:
