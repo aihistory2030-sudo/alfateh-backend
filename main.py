@@ -3139,11 +3139,15 @@ def admin_list_payment_requests(admin=Depends(require_admin)):
     with get_db() as conn:
         rows = conn.execute(
             """
-            SELECT pr.*, u.full_name, u.email, u.phone, u.school_name, u.wilaya, u.plan AS current_plan
+            SELECT
+                pr.id, pr.user_id, pr.plan_key, pr.amount_dzd, pr.sender_rip,
+                pr.reference_note, pr.receipt_path, pr.receipt_filename,
+                pr.status, pr.admin_note, pr.created_at, pr.reviewed_at,
+                u.full_name, u.email, u.phone, u.school_name, u.wilaya, u.plan AS current_plan
             FROM payment_requests pr
             JOIN users u ON u.id = pr.user_id
             ORDER BY CASE WHEN pr.status = 'pending' THEN 0 ELSE 1 END, pr.created_at DESC, pr.id DESC
-            LIMIT 100
+            LIMIT 150
             """
         ).fetchall()
     return {"items": [dict(r) for r in rows]}
