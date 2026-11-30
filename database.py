@@ -58,6 +58,16 @@ class _PgConnectionWrapper:
                 (tbl,),
             )
             return _PgCursorWrapper(cur)
+        if re.search(r"FROM\s+sqlite_master", stripped, flags=re.IGNORECASE):
+            cur = self._conn.cursor()
+            cur.execute(
+                "SELECT table_name AS name FROM information_schema.tables WHERE table_schema = 'public'"
+            )
+            return _PgCursorWrapper(cur)
+        if re.match(r"PRAGMA\s+foreign_keys", stripped, flags=re.IGNORECASE):
+            cur = self._conn.cursor()
+            cur.execute("SELECT 1")
+            return _PgCursorWrapper(cur)
 
         pg_sql = _translate_sql_for_pg(stripped)
         cur = self._conn.cursor()
@@ -305,6 +315,7 @@ def init_db():
                 reference_note TEXT DEFAULT '',
                 receipt_path TEXT DEFAULT '',
                 receipt_filename TEXT DEFAULT '',
+                receipt_b64 TEXT DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'pending',
                 admin_note TEXT DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -358,6 +369,10 @@ def init_db():
         for col_name, col_def in user_migrations:
             if col_name not in ucols:
                 conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
+
+        pcols = [r["name"] for r in conn.execute("PRAGMA table_info(payment_requests)").fetchall()]
+        if "receipt_b64" not in pcols:
+            conn.execute("ALTER TABLE payment_requests ADD COLUMN receipt_b64 TEXT DEFAULT ''")
 
         # Seed default BaridiMob settings if not present
         default_settings = {

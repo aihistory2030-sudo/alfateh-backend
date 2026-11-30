@@ -185,6 +185,8 @@ class RegisterRequest(BaseModel):
     level: str = "middle"
     subject: str = ""
     ref_code: str = ""
+    captcha_token: str = ""
+    captcha_answer: str = ""
 
 
 class ProfileUpdateRequest(BaseModel):
@@ -265,6 +267,8 @@ class RegradeItemRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: str
     password: str
+    captcha_token: str = ""
+    captcha_answer: str = ""
 
 
 class GoogleAuthRequest(BaseModel):
@@ -584,10 +588,63 @@ async def transcribe_voice_arabic(
     raise HTTPException(status_code=503, detail="تعذر تفريغ الصوت حالياً")
 
 
+DISPOSABLE_SPAM_DOMAINS = {
+    "mailinator.com", "tempmail.com", "10minutemail.com", "guerrillamail.com",
+    "yopmail.com", "trashmail.com", "sharklasers.com", "dispostable.com",
+    "maildrop.cc", "getnada.com", "throwawaymail.com", "temp-mail.org",
+    "fakeinbox.com", "mohmal.com", "emailondeck.com",
+}
+
+
+def _verify_math_captcha(token: str, answer: str):
+    tok = (token or "").strip()
+    ans_raw = (answer or "").strip()
+    # Normalize Arabic-Indic digits
+    ans_norm = (
+        ans_raw.replace("٠", "0").replace("١", "1").replace("٢", "2").replace("٣", "3")
+        .replace("٤", "4").replace("٥", "5").replace("٦", "6").replace("٧", "7")
+        .replace("٨", "8").replace("٩", "9")
+    )
+    if not tok or not ans_norm:
+        raise HTTPException(status_code=400, detail="يرجى حل عملية الجمع (كود الكابتشا) قبل المتابعة")
+    try:
+        payload = jwt.decode(tok, JWT_SECRET, algorithms=[JWT_ALGO])
+        if payload.get("purpose") != "math_captcha":
+            raise ValueError("wrong purpose")
+        expected = int(payload["ans"])
+        given = int(ans_norm)
+    except Exception:
+        raise HTTPException(status_code=400, detail="انتهت صلاحية كود التحقق أو أنه غير صالح، يرجى تحديث العملية والمحاولة مجدداً")
+    if given != expected:
+        raise HTTPException(status_code=400, detail="ناتج عملية الجمع (الكابتشا) غير صحيح، يرجى المحاولة مرة أخرى")
+
+
+@app.get("/api/auth/captcha")
+def get_math_captcha():
+    import random
+    a = random.randint(1, 9)
+    b = random.randint(1, 9)
+    exp = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=20)
+    tok = jwt.encode(
+        {"purpose": "math_captcha", "ans": a + b, "nonce": uuid.uuid4().hex[:8], "exp": exp},
+        JWT_SECRET,
+        algorithm=JWT_ALGO,
+    )
+    return {"token": tok, "question": f"{a} + {b}", "a": a, "b": b}
+
+
 # ---------- Auth Routes ----------
 @app.post("/api/auth/register")
 def register(req: RegisterRequest):
+    _verify_math_captcha(req.captcha_token, req.captcha_answer)
     email = req.email.strip().lower()
+    if not re.match(r"^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$", email):
+        raise HTTPException(status_code=400, detail="صيغة البريد الإلكتروني غير صالحة")
+    domain = email.split("@")[-1]
+    if domain in DISPOSABLE_SPAM_DOMAINS:
+        raise HTTPException(status_code=400, detail="لا يُسمح بالتسجيل ببريد إلكتروني مؤقت أو وهمي")
+    if len((req.full_name or "").strip()) < 2:
+        raise HTTPException(status_code=400, detail="يرجى كتابة الاسم الكامل بشكل صحيح")
     if len(req.password) < 6:
         raise HTTPException(status_code=400, detail="كلمة المرور يجب أن تتكون من 6 أحرف على الأقل")
     with get_db() as conn:
@@ -625,6 +682,7 @@ def register(req: RegisterRequest):
 
 @app.post("/api/auth/login")
 def login(req: LoginRequest):
+    _verify_math_captcha(req.captcha_token, req.captcha_answer)
     email = req.email.strip().lower()
     with get_db() as conn:
         row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
@@ -2992,14 +3050,18 @@ async def submit_baridimob_payment(
     ext = os.path.splitext(receipt_file.filename or "receipt.jpg")[1].lower() or ".jpg"
     stored_name = f"receipt_{user['id']}_{uuid.uuid4().hex[:10]}{ext}"
     stored_path = os.path.join(RECEIPTS_DIR, stored_name)
-    with open(stored_path, "wb") as f:
-        f.write(raw)
+    try:
+        with open(stored_path, "wb") as f:
+            f.write(raw)
+    except Exception:
+        pass
+    receipt_b64 = base64.b64encode(raw).decode("ascii")
 
     with get_db() as conn:
         cur = conn.execute(
             """
-            INSERT INTO payment_requests (user_id, plan_key, amount_dzd, sender_rip, reference_note, receipt_path, receipt_filename, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
+            INSERT INTO payment_requests (user_id, plan_key, amount_dzd, sender_rip, reference_note, receipt_path, receipt_filename, receipt_b64, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
             """,
             (
                 user["id"],
@@ -3009,6 +3071,7 @@ async def submit_baridimob_payment(
                 reference_note.strip(),
                 stored_path,
                 receipt_file.filename or stored_name,
+                receipt_b64,
             ),
         )
         req_id = cur.lastrowid
@@ -3066,14 +3129,37 @@ def admin_get_payment_receipt(req_id: int, token: str = "", authorization: Optio
         u = conn.execute("SELECT role FROM users WHERE id = ?", (uid,)).fetchone()
         if not u or u["role"] != "admin":
             raise HTTPException(status_code=403, detail="صلاحية المدير مطلوبة")
-        pr = conn.execute("SELECT receipt_path, receipt_filename FROM payment_requests WHERE id = ?", (req_id,)).fetchone()
-    if not pr or not pr["receipt_path"] or not os.path.exists(pr["receipt_path"]):
+        pr = conn.execute(
+            "SELECT receipt_b64, receipt_path, receipt_filename FROM payment_requests WHERE id = ?",
+            (req_id,),
+        ).fetchone()
+    if not pr:
         raise HTTPException(status_code=404, detail="ملف الحوالة غير موجود")
-    with open(pr["receipt_path"], "rb") as f:
-        data = f.read()
-    fname = (pr["receipt_filename"] or "").lower()
-    mtype = "application/pdf" if fname.endswith(".pdf") else ("image/png" if fname.endswith(".png") else "image/jpeg")
-    return Response(content=data, media_type=mtype)
+    data: Optional[bytes] = None
+    if pr.get("receipt_b64"):
+        try:
+            data = base64.b64decode(pr["receipt_b64"])
+        except Exception:
+            data = None
+    if data is None and pr.get("receipt_path") and os.path.exists(pr["receipt_path"]):
+        with open(pr["receipt_path"], "rb") as f:
+            data = f.read()
+    if not data:
+        raise HTTPException(status_code=404, detail="ملف الحوالة غير موجود على الخادم (تم رفعه قبل تحديث قاعدة البيانات)")
+    fname = (pr.get("receipt_filename") or "").lower()
+    if fname.endswith(".pdf") or data[:4] == b"%PDF":
+        mtype = "application/pdf"
+    elif fname.endswith(".png") or data[:4] == b"\x89PNG":
+        mtype = "image/png"
+    elif fname.endswith(".webp"):
+        mtype = "image/webp"
+    else:
+        mtype = "image/jpeg"
+    return Response(
+        content=data,
+        media_type=mtype,
+        headers={"Content-Disposition": f'inline; filename="{fname or "receipt"}"'},
+    )
 
 
 @app.post("/api/admin/payment-requests/{req_id}/review")
@@ -3230,7 +3316,6 @@ BACKUP_TABLES = [
 @app.get("/api/admin/db-backup")
 def admin_export_full_db_backup(admin=Depends(require_admin)):
     import base64
-    from datetime import datetime
 
     tables_dump: Dict[str, List[Dict[str, Any]]] = {}
     counts: Dict[str, int] = {}
@@ -3249,21 +3334,23 @@ def admin_export_full_db_backup(admin=Depends(require_admin)):
             for r in rows:
                 d = dict(r)
                 for k, v in list(d.items()):
-                    if isinstance(v, (bytes, bytearray)):
+                    if isinstance(v, (bytes, bytearray, memoryview)):
                         d[k] = {"__b64__": base64.b64encode(bytes(v)).decode("ascii")}
+                    elif isinstance(v, (datetime.datetime, datetime.date)):
+                        d[k] = v.isoformat()
                 serialized.append(d)
             tables_dump[tbl] = serialized
             counts[tbl] = len(serialized)
 
     payload = {
         "platform": "Al-Fateh Platform",
-        "backup_version": "1.0",
-        "exported_at": datetime.utcnow().isoformat() + "Z",
+        "backup_version": "1.1",
+        "exported_at": datetime.datetime.utcnow().isoformat() + "Z",
         "counts": counts,
         "tables": tables_dump,
     }
-    stamp = datetime.utcnow().strftime("%Y-%m-%d_%H%M")
-    content = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    stamp = datetime.datetime.utcnow().strftime("%Y-%m-%d_%H%M")
+    content = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
     return Response(
         content=content,
         media_type="application/json",
