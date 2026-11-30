@@ -172,6 +172,10 @@ async def _call_gemini(
                     _mark_cooldown(tag, 60.0)
                     last_err = f"gemini/{model}: HTTP {resp.status_code}"
                     continue
+                if resp.status_code in (402, 404):
+                    _mark_cooldown(tag, 600.0)
+                    last_err = f"gemini/{model}: HTTP {resp.status_code}"
+                    continue
                 last_err = f"gemini/{model}: HTTP {resp.status_code}"
             except Exception as e:
                 last_err = f"gemini/{model}: {e}"
@@ -233,6 +237,10 @@ async def _call_openai_compat(
                     _mark_cooldown(tag, 60.0)
                     last_err = f"{provider_name}/{model}: HTTP {resp.status_code}"
                     continue
+                if resp.status_code in (402, 404):
+                    _mark_cooldown(tag, 600.0)
+                    last_err = f"{provider_name}/{model}: HTTP {resp.status_code}"
+                    continue
                 last_err = f"{provider_name}/{model}: HTTP {resp.status_code}"
             except Exception as e:
                 last_err = f"{provider_name}/{model}: {e}"
@@ -275,46 +283,49 @@ async def generate_text_json(
     prompt: str,
     temperature: float = 0.4,
     gemini_override: Optional[str] = None,
-    timeout: float = 85.0,
+    timeout: float = 32.0,
 ) -> Tuple[Dict[str, Any], str]:
     """
-    Routes TEXT generation across free high-quota providers FIRST (Cerebras 1M/day -> Groq ->
-    NVIDIA NIM -> Mistral -> SambaNova -> OpenRouter -> Cohere) and falls back to Google Gemini
-    (rotating 4 models), preserving Gemini's quota for Vision/Handwriting OCR!
-    Returns (parsed_json_dict, provider_used_tag).
+    Routes TEXT generation across live-verified fast providers with strict per-provider
+    timeouts (<=32s) so long BEM exam/lesson-plan JSON never hits Render's HTTP timeout!
+    Order: Gemini (flash-lite-latest -> flash-latest) -> Groq -> Z.AI -> NVIDIA NIM ->
+    Cerebras -> Mistral -> SiliconFlow -> SambaNova -> OpenRouter -> Cohere.
+    Dead/out-of-credit (402/404) endpoints auto-cool-down for 10 minutes.
     """
     messages = [
         {
             "role": "system",
-            "content": "أنت خبير تربوي جزائري. أجب دائماً بصيغة JSON صالحة فقط بدون أي نص خارج JSON.",
+            "content": "أنت خبير تربوي جزائري ومفتش مركزي. أجب دائماً بصيغة JSON صالحة فقط بدون أي نص خارج JSON.",
         },
         {"role": "user", "content": prompt},
     ]
     errors: List[str] = []
+    per_call_timeout = min(float(timeout), 32.0)
+    http_timeout = httpx.Timeout(connect=10.0, read=per_call_timeout, write=15.0, pool=10.0)
 
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        # 1. Cerebras (1M tokens/day FREE — live-verified HTTP 200 models)
-        ck = os.getenv("CEREBRAS_API_KEY", "").strip()
-        if ck:
-            txt, used, err = await _call_openai_compat(
-                client,
-                "cerebras",
-                "https://api.cerebras.ai/v1/chat/completions",
-                ck,
-                ["qwen-3.8-27b", "gpt-oss-120b"],
-                messages,
-                temperature,
-                use_json_format=False,
+    async with httpx.AsyncClient(timeout=http_timeout) as client:
+        # 1. Google Gemini (Fastest & strongest Arabic BEM/ONEC structured JSON — 5-8s!)
+        gkeys = _get_gemini_keys(gemini_override)
+        if gkeys:
+            gemini_text_models = [
+                "gemini-flash-lite-latest",
+                "gemini-flash-latest",
+                "gemini-2.5-flash",
+                "gemini-2.0-flash",
+                "gemma-3-27b-it",
+            ]
+            txt, used, err = await _call_gemini(
+                client, [{"text": prompt}], gemini_text_models, gkeys, temperature
             )
             if txt:
                 try:
                     return extract_json_object(txt), used
                 except Exception as e:
-                    errors.append(f"cerebras json: {e}")
+                    errors.append(f"gemini json: {e}")
             elif err:
                 errors.append(err)
 
-        # 2. Groq (blazing fast FREE — live-verified HTTP 200 models)
+        # 2. Groq (Blazing fast fallback when within daily/minute token quota)
         gk = os.getenv("GROQ_API_KEY", "").strip()
         if gk:
             txt, used, err = await _call_openai_compat(
@@ -335,28 +346,7 @@ async def generate_text_json(
             elif err:
                 errors.append(err)
 
-        # 3. NVIDIA NIM (~40 RPM FREE — live-verified HTTP 200 models)
-        nk = os.getenv("NVIDIA_API_KEY", "").strip()
-        if nk:
-            txt, used, err = await _call_openai_compat(
-                client,
-                "nvidia",
-                "https://integrate.api.nvidia.com/v1/chat/completions",
-                nk,
-                ["mistralai/mistral-large-4-1t-a52b", "z-ai/glm-5.3-flash"],
-                messages,
-                temperature,
-                use_json_format=False,
-            )
-            if txt:
-                try:
-                    return extract_json_object(txt), used
-                except Exception as e:
-                    errors.append(f"nvidia json: {e}")
-            elif err:
-                errors.append(err)
-
-        # 3b. Z.AI / Zhipu GLM-4.5-Flash (100% FREE forever — live-verified HTTP 200)
+        # 3. Z.AI / Zhipu GLM-4.5-Flash (100% FREE forever — live-verified HTTP 200)
         zk = os.getenv("ZAI_API_KEY", "").strip()
         if zk:
             txt, used, err = await _call_openai_compat(
@@ -377,7 +367,49 @@ async def generate_text_json(
             elif err:
                 errors.append(err)
 
-        # 3c. SiliconFlow Global (Qwen3-8B / Qwen2.5-7B — live-verified HTTP 200)
+        # 4. NVIDIA NIM (~40 RPM FREE — live-verified HTTP 200 models)
+        nk = os.getenv("NVIDIA_API_KEY", "").strip()
+        if nk:
+            txt, used, err = await _call_openai_compat(
+                client,
+                "nvidia",
+                "https://integrate.api.nvidia.com/v1/chat/completions",
+                nk,
+                ["mistralai/mistral-large-4-1t-a52b", "z-ai/glm-5.3-flash"],
+                messages,
+                temperature,
+                use_json_format=False,
+            )
+            if txt:
+                try:
+                    return extract_json_object(txt), used
+                except Exception as e:
+                    errors.append(f"nvidia json: {e}")
+            elif err:
+                errors.append(err)
+
+        # 5. Cerebras (backup — auto-skipped for 10m if HTTP 402)
+        ck = os.getenv("CEREBRAS_API_KEY", "").strip()
+        if ck:
+            txt, used, err = await _call_openai_compat(
+                client,
+                "cerebras",
+                "https://api.cerebras.ai/v1/chat/completions",
+                ck,
+                ["qwen-3.8-27b", "gpt-oss-120b"],
+                messages,
+                temperature,
+                use_json_format=False,
+            )
+            if txt:
+                try:
+                    return extract_json_object(txt), used
+                except Exception as e:
+                    errors.append(f"cerebras json: {e}")
+            elif err:
+                errors.append(err)
+
+        # 6. SiliconFlow Global (backup — auto-skipped for 10m if HTTP 402)
         sfk = os.getenv("SILICONFLOW_API_KEY", "").strip()
         if sfk:
             txt, used, err = await _call_openai_compat(
@@ -398,7 +430,7 @@ async def generate_text_json(
             elif err:
                 errors.append(err)
 
-        # 4. Mistral AI (FREE Experiment tier — live-verified model IDs)
+        # 7. Mistral AI (backup — auto-skipped for 10m if HTTP 402)
         mk = os.getenv("MISTRAL_API_KEY", "").strip()
         if mk:
             txt, used, err = await _call_openai_compat(
@@ -418,7 +450,7 @@ async def generate_text_json(
             elif err:
                 errors.append(err)
 
-        # 5. SambaNova Cloud (FREE tier)
+        # 8. SambaNova Cloud (FREE tier)
         sk = os.getenv("SAMBANOVA_API_KEY", "").strip()
         if sk:
             txt, used, err = await _call_openai_compat(
@@ -438,7 +470,7 @@ async def generate_text_json(
             elif err:
                 errors.append(err)
 
-        # 6. OpenRouter (:free models)
+        # 9. OpenRouter (:free models)
         ok = os.getenv("OPENROUTER_API_KEY", "").strip()
         if ok:
             txt, used, err = await _call_openai_compat(
@@ -467,7 +499,7 @@ async def generate_text_json(
             elif err:
                 errors.append(err)
 
-        # 7. Cohere (Command A Arabic)
+        # 10. Cohere (Command A Arabic)
         coh = os.getenv("COHERE_API_KEY", "").strip()
         if coh:
             txt, used, err = await _call_cohere_text(client, coh, prompt, temperature)
@@ -476,27 +508,6 @@ async def generate_text_json(
                     return extract_json_object(txt), used
                 except Exception as e:
                     errors.append(f"cohere json: {e}")
-            elif err:
-                errors.append(err)
-
-        # 8. Google Gemini (Multi-key + 4-model rotation including Gemma 3 27B)
-        gkeys = _get_gemini_keys(gemini_override)
-        if gkeys:
-            gemini_text_models = [
-                "gemini-2.5-flash",
-                "gemini-2.0-flash",
-                "gemini-2.0-flash-lite",
-                "gemini-flash-latest",
-                "gemma-3-27b-it",
-            ]
-            txt, used, err = await _call_gemini(
-                client, [{"text": prompt}], gemini_text_models, gkeys, temperature
-            )
-            if txt:
-                try:
-                    return extract_json_object(txt), used
-                except Exception as e:
-                    errors.append(f"gemini json: {e}")
             elif err:
                 errors.append(err)
 
