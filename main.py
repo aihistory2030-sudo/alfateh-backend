@@ -3923,6 +3923,225 @@ async def api_scan_timetable(
         raise HTTPException(status_code=500, detail=f"تعذر تحليل صورة جدول استعمال الزمن: {exc}")
 
 
+# ---------- Promo & Gift Codes (أكواد الترويج والهدايا للاشتراكات) ----------
+def _ensure_promo_tables(conn):
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS promo_codes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT UNIQUE NOT NULL,
+            reward_type TEXT NOT NULL DEFAULT 'trials',
+            plan_key TEXT NOT NULL DEFAULT 'monthly',
+            bonus_days INTEGER NOT NULL DEFAULT 30,
+            bonus_trials INTEGER NOT NULL DEFAULT 50,
+            max_uses INTEGER NOT NULL DEFAULT 50,
+            used_count INTEGER NOT NULL DEFAULT 0,
+            note TEXT NOT NULL DEFAULT '',
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS promo_redemptions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            promo_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            redeemed_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+
+
+class CreatePromoCodeRequest(BaseModel):
+    code: str
+    reward_type: str = "trials"  # "trials" | "plan"
+    plan_key: str = "monthly"
+    bonus_days: int = 30
+    bonus_trials: int = 50
+    max_uses: int = 50
+    note: str = ""
+
+
+class RedeemPromoRequest(BaseModel):
+    code: str
+
+
+@app.get("/api/admin/promo-codes")
+def admin_list_promo_codes(admin: Dict[str, Any] = Depends(require_admin)):
+    with get_db() as conn:
+        _ensure_promo_tables(conn)
+        rows = conn.execute(
+            "SELECT * FROM promo_codes ORDER BY id DESC LIMIT 100"
+        ).fetchall()
+    return {"items": [dict(r) for r in rows]}
+
+
+@app.post("/api/admin/promo-codes")
+def admin_create_promo_code(
+    body: CreatePromoCodeRequest,
+    admin: Dict[str, Any] = Depends(require_admin),
+):
+    clean_code = re.sub(r"[^A-Za-z0-9_-]", "", (body.code or "").strip().upper())
+    if len(clean_code) < 3:
+        raise HTTPException(status_code=400, detail="يجب أن يحتوي الكود على 3 أحرف أو أرقام على الأقل.")
+    reward_type = "plan" if body.reward_type == "plan" else "trials"
+    plan_key = body.plan_key if body.plan_key in ("monthly", "term", "annual", "lifetime") else "monthly"
+    bonus_days = max(1, min(3650, int(body.bonus_days or 30)))
+    bonus_trials = max(1, min(5000, int(body.bonus_trials or 50)))
+    max_uses = max(1, min(10000, int(body.max_uses or 50)))
+    with get_db() as conn:
+        _ensure_promo_tables(conn)
+        existing = conn.execute("SELECT id FROM promo_codes WHERE code = ?", (clean_code,)).fetchone()
+        if existing:
+            raise HTTPException(status_code=400, detail="هذا الكود موجود بالفعل.")
+        cur = conn.execute(
+            """
+            INSERT INTO promo_codes (code, reward_type, plan_key, bonus_days, bonus_trials, max_uses, note)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (clean_code, reward_type, plan_key, bonus_days, bonus_trials, max_uses, (body.note or "").strip()[:180]),
+        )
+        promo_id = cur.lastrowid
+    return {"ok": True, "id": promo_id, "code": clean_code}
+
+
+@app.delete("/api/admin/promo-codes/{promo_id}")
+def admin_delete_promo_code(
+    promo_id: int,
+    admin: Dict[str, Any] = Depends(require_admin),
+):
+    with get_db() as conn:
+        _ensure_promo_tables(conn)
+        conn.execute("DELETE FROM promo_codes WHERE id = ?", (promo_id,))
+    return {"ok": True}
+
+
+@app.post("/api/billing/redeem-promo")
+def redeem_promo_code(
+    body: RedeemPromoRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    clean_code = re.sub(r"[^A-Za-z0-9_-]", "", (body.code or "").strip().upper())
+    if not clean_code:
+        raise HTTPException(status_code=400, detail="يرجى إدخال كود الترويج أولاً.")
+    with get_db() as conn:
+        _ensure_promo_tables(conn)
+        promo = conn.execute(
+            "SELECT * FROM promo_codes WHERE code = ? AND is_active = 1",
+            (clean_code,),
+        ).fetchone()
+        if not promo:
+            raise HTTPException(status_code=404, detail="كود الترويج غير صالح أو منتهي الصلاحية.")
+        if int(promo["used_count"] or 0) >= int(promo["max_uses"] or 0):
+            raise HTTPException(status_code=400, detail="تم استنفاد الحد الأقصى لاستخدام هذا الكود.")
+        already = conn.execute(
+            "SELECT id FROM promo_redemptions WHERE promo_id = ? AND user_id = ?",
+            (promo["id"], user["id"]),
+        ).fetchone()
+        if already:
+            raise HTTPException(status_code=400, detail="لقد استخدمت هذا الكود سابقاً على حسابك.")
+
+        u = conn.execute("SELECT id, plan, scan_quota, plan_expires_at FROM users WHERE id = ?", (user["id"],)).fetchone()
+        if not u:
+            raise HTTPException(status_code=404, detail="الحساب غير موجود.")
+
+        if promo["reward_type"] == "plan":
+            days = int(promo["bonus_days"] or 30)
+            plan_key = promo["plan_key"] or "monthly"
+            exp_dt = (datetime.utcnow() + timedelta(days=days)).strftime("%Y-%m-%d")
+            new_quota = max(int(u["scan_quota"] or 20), 5000 if plan_key != "monthly" else 1000)
+            conn.execute(
+                "UPDATE users SET plan = ?, scan_quota = ?, plan_expires_at = ? WHERE id = ?",
+                (plan_key, new_quota, exp_dt, user["id"]),
+            )
+            msg = f"🎉 مبروك! تم تفعيل باقة ({plan_key}) لمدة {days} يوماً بنجاح حتى {exp_dt}!"
+        else:
+            bonus = int(promo["bonus_trials"] or 50)
+            new_quota = int(u["scan_quota"] or 20) + bonus
+            conn.execute("UPDATE users SET scan_quota = ? WHERE id = ?", (new_quota, user["id"]))
+            msg = f"🎁 مبروك! تمت إضافة +{bonus} محاولة ذكاء اصطناعي مجانية إلى رصيدك (الرصيد الجديد: {new_quota})!"
+
+        conn.execute(
+            "INSERT INTO promo_redemptions (promo_id, user_id) VALUES (?, ?)",
+            (promo["id"], user["id"]),
+        )
+        conn.execute(
+            "UPDATE promo_codes SET used_count = used_count + 1 WHERE id = ?",
+            (promo["id"],),
+        )
+    return {"ok": True, "message": msg}
+
+
+# ---------- Live Classroom AI Quiz Generator (مسابقة القسم المباشرة — Kahoot AI) ----------
+class GenerateClassroomQuizRequest(BaseModel):
+    subject: str
+    grade_year: str
+    topic: str
+    question_count: int = 8
+
+
+@app.post("/api/quiz/generate")
+async def api_generate_classroom_quiz(
+    body: GenerateClassroomQuizRequest,
+    x_gemini_key: Optional[str] = Header(default=None),
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    from ai_router import generate_text_json, has_any_ai_key
+    q_count = max(4, min(12, int(body.question_count or 8)))
+    if not has_any_ai_key(x_gemini_key, vision_required=False):
+        raise HTTPException(status_code=503, detail="مفاتيح الذكاء الاصطناعي غير مفعلة حالياً.")
+    prompt = f"""أنت أستاذ جزائري خبير. أنشئ مسابقة صفّية تفاعلية (اختيار من متعدد QCM) من {q_count} أسئلة شيّقة ومتدرجة الصعوبة لتلاميذ {body.grade_year} في مادة {body.subject} حول موضوع: «{body.topic}».
+الشروط:
+- كل سؤال له 4 خيارات قصيرة وواضحة ومحددة.
+- حدّد رقم الإجابة الصحيحة بدقة (`correct_index` من 0 إلى 3) مع شرح مختصر من سطر واحد (`explanation`).
+- أرجع JSON صالحاً فقط:
+{{
+  "title": "مسابقة {body.subject}: {body.topic}",
+  "questions": [
+    {{
+      "question": "نص السؤال الواضح؟",
+      "options": ["الخيار أ", "الخيار ب", "الخيار ج", "الخيار د"],
+      "correct_index": 0,
+      "explanation": "التعليل العلمي المختصر للإجابة الصحيحة."
+    }}
+  ]
+}}"""
+    try:
+        parsed, provider = await generate_text_json(
+            prompt, temperature=0.45, gemini_override=x_gemini_key, timeout=30.0
+        )
+        questions = parsed.get("questions") or []
+        cleaned = []
+        for q in questions[:q_count]:
+            if not isinstance(q, dict):
+                continue
+            opts = q.get("options") if isinstance(q.get("options"), list) else []
+            if len(opts) < 2:
+                continue
+            c_idx = int(q.get("correct_index", 0))
+            if c_idx < 0 or c_idx >= len(opts):
+                c_idx = 0
+            cleaned.append(
+                {
+                    "question": str(q.get("question") or "").strip(),
+                    "options": [str(o).strip() for o in opts[:4]],
+                    "correct_index": c_idx,
+                    "explanation": str(q.get("explanation") or "").strip(),
+                }
+            )
+        if not cleaned:
+            raise ValueError("لم يتم توليد أسئلة صالحة")
+        return {
+            "title": str(parsed.get("title") or f"مسابقة {body.subject}: {body.topic}"),
+            "provider": provider,
+            "questions": cleaned,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"تعذر توليد المسابقة: {exc}")
+
+
 # ---------- Serve Static Frontend on cPanel Passenger (when deployed on alfateh.iiwjhsai.org) ----------
 _CPANEL_STATIC_DIR = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "public_html", "alfateh.iiwjhsai.org")
