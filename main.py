@@ -4244,6 +4244,88 @@ async def api_generate_classroom_quiz(
         raise HTTPException(status_code=500, detail=f"تعذر توليد المسابقة: {exc}")
 
 
+# ---------- Teacher Pedagogical AI Assistant (المساعد الذكي للأستاذ: فهم الدروس، أسئلة التلاميذ، وإزالة اللبس) ----------
+class TeacherAssistantRequest(BaseModel):
+    level: str = "middle"
+    grade_year: str = "السنة الرابعة متوسط"
+    stream: str = ""
+    subject: str = "التاريخ والجغرافيا"
+    lesson_topic: str = ""
+    mode: str = "explain_lesson"  # explain_lesson | answer_student | clarify_confusion | examples_analogies
+    question: str
+    history: List[Dict[str, str]] = []
+
+
+@app.post("/api/assistant/ask")
+async def teacher_ai_assistant_ask(
+    body: TeacherAssistantRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+    x_gemini_key: Optional[str] = Header(default=None),
+):
+    ensure_trial_available(user)
+    from ai_router import generate_text_json
+
+    level_ar = {"primary": "الطور الابتدائي", "middle": "الطور المتوسط", "high": "الطور الثانوي"}.get(
+        body.level, body.level
+    )
+    mode_instructions = {
+        "explain_lesson": "قدّم للأستاذ فهماً عميقاً ومنهجياً للدرس مع تبسيطه تربوياً وفق المنهاج الجزائري الرسمي.",
+        "answer_student": "ساعِد الأستاذ في صياغة إجابة ذكية، علمية، ومقنعة لسؤال طرحه تلميذ في القسم بما يناسب سنه ومستواه.",
+        "clarify_confusion": "اشرح بدقة سبب الالتباس أو الخلط الشائع لدى التلاميذ في هذه النقطة، وقدّم طريقة واضحة وسلسة لإزالة اللبس نهائياً.",
+        "examples_analogies": "ابتكر أمثلة واقعية من البيئة الجزائرية وتشبيهات ذكية تقرّب المفهوم لأذهان التلاميذ بسرعة.",
+    }
+    mode_desc = mode_instructions.get(body.mode, mode_instructions["explain_lesson"])
+
+    history_block = ""
+    if body.history:
+        recent = body.history[-4:]
+        lines = []
+        for h in recent:
+            role_lbl = "الأستاذ" if h.get("role") == "user" else "المساعد"
+            txt = str(h.get("text") or "").strip()[:350]
+            if txt:
+                lines.append(f"- {role_lbl}: {txt}")
+        if lines:
+            history_block = "\nسياق الحوار السابق:\n" + "\n".join(lines) + "\n"
+
+    stream_part = f" | الشعبة/التخصص: {body.stream}" if (body.stream or "").strip() else ""
+    topic_part = f" | موضوع الدرس: {body.lesson_topic}" if (body.lesson_topic or "").strip() else ""
+
+    prompt = f"""أنت «المساعد البيداغوجي الذكي» المخصص للأستاذ الجزائري، خبير بمناهج وزارة التربية الوطنية الجزائرية لجميع الأطوار والمواد.
+السياق التربوي:
+- الطور: {level_ar} | المستوى: {body.grade_year}{stream_part}
+- المادة: {body.subject}{topic_part}
+- المطلوب: {mode_desc}
+{history_block}
+سؤال / طلب الأستاذ الآن:
+«{body.question.strip()}»
+
+أجب بلغة عربية فصيحة واضحة ودقيقة علمياً ومناسبة للمنهاج الجزائري، وأرجع JSON صالحاً فقط بهذا الشكل:
+{{
+  "direct_answer": "الشرح العلمي الدقيق والمباشر للأستاذ (فقرة أو نقاط واضحة وموثقة)",
+  "simplified_for_students": "كيف تشرح هذه الفكرة للتلميذ في القسم بعبارات مبسطة تناسب سنه",
+  "real_life_example": "مثال واقعي من الحياة اليومية أو تشبيه ذكي يرسّخ الفكرة فوراً",
+  "common_misconception": "الخطأ أو اللبس الشائع لدى التلاميذ في هذه النقطة وكيف تصححه لهم",
+  "quick_check_question": "سؤال تقويمي سريع يطرحه الأستاذ شفهياً على القسم للتأكد من الفهم مع جوابه المختصر"
+}}"""
+
+    try:
+        parsed, provider = await generate_text_json(
+            prompt, temperature=0.35, gemini_override=x_gemini_key, timeout=32.0
+        )
+        increment_user_trial(user["id"])
+        return {
+            "provider": provider,
+            "direct_answer": str(parsed.get("direct_answer") or "").strip(),
+            "simplified_for_students": str(parsed.get("simplified_for_students") or "").strip(),
+            "real_life_example": str(parsed.get("real_life_example") or "").strip(),
+            "common_misconception": str(parsed.get("common_misconception") or "").strip(),
+            "quick_check_question": str(parsed.get("quick_check_question") or "").strip(),
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"تعذر الحصول على إجابة المساعد الذكي: {exc}")
+
+
 # ---------- Serve Static Frontend on cPanel Passenger (when deployed on alfateh.iiwjhsai.org) ----------
 _CPANEL_STATIC_DIR = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "public_html", "alfateh.iiwjhsai.org")
