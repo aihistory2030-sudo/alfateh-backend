@@ -3002,6 +3002,76 @@ def get_baridimob_settings(conn) -> Dict[str, str]:
     }
 
 
+def _default_billing_plans_list() -> List[Dict[str, Any]]:
+    meta_extra = {
+        "monthly": {
+            "unit": "دج / شهر",
+            "sub_note": "مناسبة لفترة الاختبارات وحجز النقاط",
+            "featured": False,
+            "enabled": True,
+        },
+        "term": {
+            "unit": "دج / فصل",
+            "sub_note": "أقل من 670 دج شهرياً طوال الفصل",
+            "featured": False,
+            "enabled": True,
+        },
+        "annual": {
+            "unit": "دج / سنة",
+            "sub_note": "أقل من 250 دج شهرياً — أفضل قيمة للأستاذ",
+            "featured": True,
+            "enabled": True,
+        },
+    }
+    out: List[Dict[str, Any]] = []
+    for k in ("monthly", "term", "annual"):
+        base = dict(BILLING_PLANS[k])
+        base.update(meta_extra[k])
+        out.append(base)
+    return out
+
+
+def get_dynamic_billing_plans(conn, include_disabled: bool = False) -> List[Dict[str, Any]]:
+    defaults = {p["key"]: p for p in _default_billing_plans_list()}
+    row = conn.execute(
+        "SELECT value FROM platform_settings WHERE key = ?",
+        ("billing_plans_json",),
+    ).fetchone()
+    if row and row["value"]:
+        try:
+            saved = json.loads(row["value"])
+            if isinstance(saved, list) and len(saved) > 0:
+                merged: List[Dict[str, Any]] = []
+                for item in saved:
+                    if not isinstance(item, dict):
+                        continue
+                    k = str(item.get("key", "")).strip().lower()
+                    if k not in defaults:
+                        continue
+                    plan_obj = dict(defaults[k])
+                    plan_obj["name"] = str(item.get("name") or plan_obj["name"]).strip()
+                    plan_obj["price_dzd"] = max(0, int(item.get("price_dzd", plan_obj["price_dzd"])))
+                    plan_obj["unit"] = str(item.get("unit") or plan_obj["unit"]).strip()
+                    plan_obj["duration_days"] = max(1, int(item.get("duration_days", plan_obj["duration_days"])))
+                    plan_obj["duration_label"] = str(item.get("duration_label") or plan_obj["duration_label"]).strip()
+                    plan_obj["badge"] = str(item.get("badge") if item.get("badge") is not None else plan_obj["badge"]).strip()
+                    plan_obj["sub_note"] = str(item.get("sub_note") if item.get("sub_note") is not None else plan_obj["sub_note"]).strip()
+                    plan_obj["featured"] = bool(item.get("featured", plan_obj["featured"]))
+                    plan_obj["enabled"] = bool(item.get("enabled", True))
+                    feats = item.get("features")
+                    if isinstance(feats, list):
+                        clean_feats = [str(f).strip() for f in feats if str(f).strip()]
+                        if clean_feats:
+                            plan_obj["features"] = clean_feats
+                    merged.append(plan_obj)
+                if merged:
+                    return merged if include_disabled else [p for p in merged if p.get("enabled", True)]
+        except Exception:
+            pass
+    base_list = _default_billing_plans_list()
+    return base_list if include_disabled else [p for p in base_list if p.get("enabled", True)]
+
+
 def ensure_trial_available(user: Dict[str, Any]):
     if user.get("role") == "admin":
         return
@@ -3045,6 +3115,7 @@ def get_billing_info(user=Depends(get_current_user)):
             (user["id"],),
         ).fetchone()
         settings = get_baridimob_settings(conn)
+        dynamic_plans = get_dynamic_billing_plans(conn, include_disabled=False)
         reqs = [
             dict(r)
             for r in conn.execute(
@@ -3068,10 +3139,41 @@ def get_billing_info(user=Depends(get_current_user)):
         "scans_used": used,
         "remaining_trials": remaining,
         "plan_expires_at": (urow["plan_expires_at"] if urow else "") or "",
-        "plans": list(BILLING_PLANS.values()),
+        "plans": dynamic_plans,
         "baridimob": settings,
         "my_requests": reqs,
     }
+
+
+@app.get("/api/admin/billing-plans")
+def admin_get_billing_plans(admin=Depends(require_admin)):
+    with get_db() as conn:
+        return {"plans": get_dynamic_billing_plans(conn, include_disabled=True)}
+
+
+@app.put("/api/admin/billing-plans")
+def admin_update_billing_plans(body: Dict[str, Any], admin=Depends(require_admin)):
+    plans = body.get("plans")
+    if not isinstance(plans, list) or len(plans) == 0:
+        raise HTTPException(status_code=400, detail="يرجى إرسال قائمة باقات صالحة")
+    with get_db() as conn:
+        payload_str = json.dumps(plans, ensure_ascii=False)
+        existing = conn.execute(
+            "SELECT key FROM platform_settings WHERE key = ?",
+            ("billing_plans_json",),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE platform_settings SET value = ? WHERE key = ?",
+                (payload_str, "billing_plans_json"),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO platform_settings (key, value) VALUES (?, ?)",
+                ("billing_plans_json", payload_str),
+            )
+        updated = get_dynamic_billing_plans(conn, include_disabled=True)
+    return {"ok": True, "plans": updated}
 
 
 @app.post("/api/billing/submit-payment")
