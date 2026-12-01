@@ -4326,6 +4326,112 @@ async def teacher_ai_assistant_ask(
         raise HTTPException(status_code=500, detail=f"تعذر الحصول على إجابة المساعد الذكي: {exc}")
 
 
+# ---------- Al-Fateh Community Exchange Hub (مكتبة التبادل التعاوني بين الأساتذة — +2 رصيد AI لكل تحميل) ----------
+def _ensure_community_table(conn):
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS community_resources (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            author_id INTEGER NOT NULL,
+            author_name TEXT NOT NULL,
+            author_wilaya TEXT DEFAULT '',
+            title TEXT NOT NULL,
+            kind TEXT DEFAULT 'lesson',
+            level TEXT DEFAULT 'middle',
+            subject TEXT DEFAULT '',
+            grade_year TEXT DEFAULT '',
+            content TEXT NOT NULL,
+            downloads_count INTEGER DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+
+
+class PublishCommunityResourceRequest(BaseModel):
+    title: str
+    kind: str = "lesson"  # lesson | exam | club | worksheet
+    level: str = "middle"
+    subject: str = ""
+    grade_year: str = ""
+    content: str
+
+
+@app.get("/api/community/resources")
+def list_community_resources(
+    level: str = "",
+    subject: str = "",
+    kind: str = "",
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    with get_db() as conn:
+        _ensure_community_table(conn)
+        clauses = ["1=1"]
+        params: List[Any] = []
+        if level:
+            clauses.append("level = ?")
+            params.append(level)
+        if subject:
+            clauses.append("subject = ?")
+            params.append(subject)
+        if kind:
+            clauses.append("kind = ?")
+            params.append(kind)
+        rows = conn.execute(
+            f"SELECT * FROM community_resources WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT 60",
+            tuple(params),
+        ).fetchall()
+    return {"items": [dict(r) for r in rows]}
+
+
+@app.post("/api/community/resources")
+def publish_community_resource(
+    body: PublishCommunityResourceRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    if len((body.title or "").strip()) < 3 or len((body.content or "").strip()) < 15:
+        raise HTTPException(status_code=400, detail="يرجى كتابة عنوان ومحتوى مفيد قبل النشر.")
+    with get_db() as conn:
+        _ensure_community_table(conn)
+        cur = conn.execute(
+            """
+            INSERT INTO community_resources (author_id, author_name, author_wilaya, title, kind, level, subject, grade_year, content)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user["id"],
+                user.get("full_name") or "أستاذ",
+                user.get("wilaya") or "",
+                body.title.strip(),
+                body.kind,
+                body.level,
+                body.subject.strip(),
+                body.grade_year.strip(),
+                body.content.strip(),
+            ),
+        )
+        # Immediate +3 AI bonus trials for contributing a quality pedagogical resource!
+        conn.execute("UPDATE users SET scan_quota = scan_quota + 3 WHERE id = ?", (user["id"],))
+        res_id = cur.lastrowid
+    return {"ok": True, "id": res_id, "message": "🎉 تم نشر مساهمتك بنجاح وإضافة +3 محاولات AI مجانية إلى رصيدك!"}
+
+
+@app.post("/api/community/resources/{res_id}/download")
+def record_community_download(
+    res_id: int,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    with get_db() as conn:
+        _ensure_community_table(conn)
+        row = conn.execute("SELECT id, author_id FROM community_resources WHERE id = ?", (res_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="المورد غير موجود")
+        conn.execute("UPDATE community_resources SET downloads_count = downloads_count + 1 WHERE id = ?", (res_id,))
+        if int(row["author_id"]) != int(user["id"]):
+            conn.execute("UPDATE users SET scan_quota = scan_quota + 2 WHERE id = ?", (row["author_id"],))
+    return {"ok": True}
+
+
 # ---------- Serve Static Frontend on cPanel Passenger (when deployed on alfateh.iiwjhsai.org) ----------
 _CPANEL_STATIC_DIR = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "public_html", "alfateh.iiwjhsai.org")
