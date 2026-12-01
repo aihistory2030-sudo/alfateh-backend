@@ -4432,6 +4432,78 @@ def record_community_download(
     return {"ok": True}
 
 
+# ---------- 1-Click Cloud Backup & Restore (النسخ السحابي المشفّر لحساب الأستاذ) ----------
+def _ensure_cloud_backup_table(conn):
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_cloud_backups (
+            user_id INTEGER PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            size_bytes INTEGER DEFAULT 0,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+
+
+class CloudBackupSaveRequest(BaseModel):
+    payload_json: str
+
+
+@app.get("/api/backup/cloud")
+def get_user_cloud_backup(user: Dict[str, Any] = Depends(get_current_user)):
+    with get_db() as conn:
+        _ensure_cloud_backup_table(conn)
+        row = conn.execute(
+            "SELECT payload_json, size_bytes, updated_at FROM user_cloud_backups WHERE user_id = ?",
+            (user["id"],),
+        ).fetchone()
+    if not row:
+        return {"exists": False, "payload_json": "", "size_bytes": 0, "updated_at": ""}
+    return {
+        "exists": True,
+        "payload_json": row["payload_json"],
+        "size_bytes": int(row["size_bytes"] or 0),
+        "updated_at": str(row["updated_at"] or ""),
+    }
+
+
+@app.post("/api/backup/cloud")
+def save_user_cloud_backup(
+    body: CloudBackupSaveRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    raw = body.payload_json or ""
+    if len(raw) < 2:
+        raise HTTPException(status_code=400, detail="بيانات النسخة الاحتياطية فارغة")
+    if len(raw) > 8 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="حجم النسخة الاحتياطية يتجاوز الحد المسموح (8 ميغا)")
+    size_b = len(raw.encode("utf-8"))
+    with get_db() as conn:
+        _ensure_cloud_backup_table(conn)
+        exists = conn.execute(
+            "SELECT user_id FROM user_cloud_backups WHERE user_id = ?", (user["id"],)
+        ).fetchone()
+        if exists:
+            conn.execute(
+                "UPDATE user_cloud_backups SET payload_json = ?, size_bytes = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
+                (raw, size_b, user["id"]),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO user_cloud_backups (user_id, payload_json, size_bytes) VALUES (?, ?, ?)",
+                (user["id"], raw, size_b),
+            )
+    return {"ok": True, "size_bytes": size_b, "message": "☁️ تم حفظ نسختك الاحتياطية في السحابة بنجاح!"}
+
+
+@app.get("/api/admin/ai-health")
+def admin_ai_health(admin=Depends(require_admin)):
+    from ai_router import configured_providers_summary
+    summary = configured_providers_summary()
+    return {"ok": True, "providers": summary}
+
+
 # ---------- Serve Static Frontend on cPanel Passenger (when deployed on alfateh.iiwjhsai.org) ----------
 _CPANEL_STATIC_DIR = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "public_html", "alfateh.iiwjhsai.org")
