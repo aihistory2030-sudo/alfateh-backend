@@ -1,19 +1,27 @@
 import base64
 import io
 import json
-import os
 import random
-from typing import Any, Dict, List, Optional
-import httpx
+import re
+from typing import Any, Dict, List, Optional, Tuple
 from PIL import Image, ImageEnhance, ImageOps
 from remarks_engine import parse_grade_value
 from ai_router import generate_vision_json, has_any_ai_key
 
 
-def preprocess_image(image_bytes: bytes, high_detail: bool = False) -> bytes:
+COLUMN_LABELS_AR: Dict[str, str] = {
+    "eval_grade": "التقويم المستمر / معدل تقويم النشاطات / المراقبة المستمرة",
+    "test1_grade": "الفرض الأول (فرض 1 / الفرض)",
+    "test2_grade": "الفرض الثاني (فرض 2) أو التعبير الشفوي / الأعمال التطبيقية",
+    "exam_grade": "علامة الاختبار الفصلي",
+}
+
+
+def preprocess_image(image_bytes: bytes, high_detail: bool = True) -> bytes:
     """
     Enhances contrast, auto-orients EXIF rotation, sharpens faint/messy handwriting,
-    and resizes large phone photos for maximum AI OCR accuracy.
+    and preserves high resolution (2400px) so decimal points (.25, .5, .75) and
+    vertical table grid lines remain razor-sharp for Vision OCR.
     """
     img = Image.open(io.BytesIO(image_bytes))
     img = ImageOps.exif_transpose(img)
@@ -23,11 +31,68 @@ def preprocess_image(image_bytes: bytes, high_detail: bool = False) -> bytes:
     if max(img.size) > max_dim:
         img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
     img = ImageOps.autocontrast(img, cutoff=1)
-    img = ImageEnhance.Contrast(img).enhance(1.35 if high_detail else 1.2)
-    img = ImageEnhance.Sharpness(img).enhance(1.6 if high_detail else 1.2)
+    img = ImageEnhance.Contrast(img).enhance(1.32 if high_detail else 1.2)
+    img = ImageEnhance.Sharpness(img).enhance(1.55 if high_detail else 1.2)
     out = io.BytesIO()
     img.save(out, format="JPEG", quality=94 if high_detail else 88)
     return out.getvalue()
+
+
+def _normalize_ar_name(s: str) -> str:
+    if not s:
+        return ""
+    s = re.sub(r"[\u064B-\u0652\u0640]", "", str(s))
+    s = s.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ة", "ه").replace("ى", "ي")
+    return " ".join(s.strip().split())
+
+
+def _safe_parse_scanned_grade(raw_val: Any, max_grade: float) -> Tuple[str, bool, str]:
+    """
+    Parses a scanned grade safely WITHOUT silently clamping out-of-range OCR mistakes
+    like '145' (missing dot for 14.5) to '20'.
+    Returns (normalized_grade_str, is_suspect, warning_note).
+    """
+    if raw_val is None:
+        return "", False, ""
+    raw = str(raw_val).strip()
+    if not raw or raw in ("-", "--", "—", "/", "null", "None"):
+        return "", False, ""
+
+    # Normalize Arabic-Indic digits, Arabic decimal separator, fractions
+    trans = str.maketrans("٠١٢٣٤٥٦٧٨٩،٫", "0123456789..")
+    cleaned = raw.translate(trans).replace(",", ".").replace("½", ".5").replace("¼", ".25").replace("¾", ".75").strip()
+
+    if cleaned in ("غ", "غائب", "غائبة", "abs", "ABS", "غ.", "A"):
+        return "غ", False, ""
+    if cleaned in ("معفى", "معفي", "معفاة", "م"):
+        return "معفى", False, ""
+
+    # Strip trailing "/20" or "/10" if AI included denominator
+    cleaned = re.sub(r"\s*/\s*(20|10)\s*$", "", cleaned)
+
+    try:
+        num = float(cleaned)
+    except ValueError:
+        _, norm = parse_grade_value(raw, max_grade)
+        return norm, bool(norm), f"تحقق من القراءة: {raw}" if norm else ""
+
+    if num < 0:
+        return "", True, f"قراءة سالبة غير صالحة ({raw})"
+
+    if num > max_grade:
+        # Smart missing-decimal recovery (e.g. 145 -> 14.5 on /20, or 75 -> 7.5 on /10)
+        if num / 10.0 <= max_grade:
+            recovered = round(num / 10.0, 2)
+            fmt = f"{recovered:.2f}".rstrip("0").rstrip(".")
+            return fmt, True, f"تحقق: قُرئت ({raw}) وتم تصحيحها إلى {fmt}"
+        if num / 100.0 <= max_grade:
+            recovered = round(num / 100.0, 2)
+            fmt = f"{recovered:.2f}".rstrip("0").rstrip(".")
+            return fmt, True, f"تحقق: قُرئت ({raw}) وتم تصحيحها إلى {fmt}"
+        return "", True, f"قراءة خارج السلم ({raw} > {int(max_grade)}) — يرجى الإدخال يدوياً"
+
+    formatted = f"{num:.2f}".rstrip("0").rstrip(".")
+    return formatted, False, ""
 
 
 async def scan_grade_sheet(
@@ -40,12 +105,10 @@ async def scan_grade_sheet(
     api_key_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Reads handwritten grades from a photographed grade sheet and matches them to students.
-    Supports single-column scanning OR 'all' (simultaneous eval + test1 + test2 + exam).
-    Uses Google Gemini Vision API when GEMINI_API_KEY is available.
-    Falls back to a realistic interactive Demo OCR simulator when no API key is configured.
+    Reads handwritten or printed grades from a photographed Algerian grade sheet
+    and maps every grade strictly to the right student row and exact column.
     """
-    processed_bytes = preprocess_image(image_bytes)
+    processed_bytes = preprocess_image(image_bytes, high_detail=True)
 
     if not has_any_ai_key(api_key_override, vision_required=True):
         return _simulate_demo_ocr(students, target_column, max_grade, level, has_test2)
@@ -78,53 +141,70 @@ async def _call_gemini_vision(
 
     if target_column == "all":
         cols_desc = (
-            "التقويم المستمر (eval_grade) والاختبار (exam_grade)"
+            "1) التقويم المستمر (eval_grade) | 2) الاختبار (exam_grade)"
             if level == "primary"
             else (
-                "التقويم المستمر (eval_grade)، الفرض 1 (test1_grade)، الفرض 2 (test2_grade)، والاختبار (exam_grade)"
+                "1) التقويم المستمر / المراقبة (eval_grade) | 2) الفرض 1 (test1_grade) | 3) الفرض 2 أو الشفوي/التطبيقي (test2_grade) | 4) الاختبار (exam_grade)"
                 if has_test2
-                else "التقويم المستمر (eval_grade)، الفرض (test1_grade)، والاختبار (exam_grade)"
+                else "1) التقويم المستمر / المراقبة (eval_grade) | 2) الفرض (test1_grade) | 3) الاختبار (exam_grade)"
             )
         )
-        prompt = f"""أنت خبير دقيق في قراءة كشوف النقاط المدرسية الجزائرية المكتوبة بخط اليد.
-المطلوب: استخراج جميع علامات كل تلميذ معاً في دفعة واحدة: {cols_desc}.
-السلم الأقصى للعلامة هو: {max_grade}.
-إذا كان التلميذ غائباً اكتب "غ". إذا لم تجد علامة في عمود معين اتركه "".
-أعطِ لكل تلميذ درجة ثقة (confidence) بين 0.0 و 1.0 (أقل من 0.85 إذا كان خط اليد غير واضح).
+        prompt = f"""أنت خبير فائق الدقة في قراءة كشوف النقاط المدرسية الجزائرية (كشوف الرقمنة أو الكشوف الورقية المكتوبة بخط اليد).
 
-قائمة التلاميذ:
+قواعد صارمة لضمان وضع كل علامة في مكانها الصحيح 100%:
+1. اقرأ الجدول من اليمين إلى اليسار (RTL): يبدأ عادةً بالرقم ثم اللقب والاسم ثم أعمدة النقاط بالترتيب.
+2. قبل قراءة أي سطر، حدّد عناوين الأعمدة الموجودة في رأس الجدول بدقة واكتبها في "detected_columns"، وطابق كل عمود بحقله الصحيح:
+   {cols_desc}
+   تنبيه مهم: لا تضع علامة الفرض في خانة التقويم ولا علامة الاختبار في خانة الفرض! إذا كان عمود معين فارغاً أو غير موجود في الورقة اتركه "".
+3. طابق كل سطر في الصورة بالتلميذ الموافق له عبر **الاسم واللقب** وأيضاً **الرقم التسلسلي (order)**. لا تُزح الصفوف أبداً عند وجود سطر فارغ أو تلميذ غائب!
+4. إذا كان التلميذ غير ظاهر في هذه الصفحة (مثلاً هذه الصفحة تحتوي التلاميذ من 1 إلى 20 فقط) اترك جميع خاناته "".
+5. السلم الأقصى للعلامة هو {max_grade}. انتبه بدقة للفاصلة العشرية (.25 / .5 / .75) مثل 14.5 و 08.75 و 12.25، ولا تقرأ 14.5 كـ 145.
+6. إذا كان التلميذ غائباً (غ / غائب / abs) اكتب "غ". إذا كان معفى اكتب "معفى".
+7. أعطِ درجة ثقة (confidence) بين 0.0 و 1.0 (اجعلها أقل من 0.85 إذا كان خط اليد مشطوباً أو غير واضح، مع توضيح السبب في note).
+
+قائمة تلاميذ الفوج:
 {json.dumps(student_roster, ensure_ascii=False)}
 
-أرجع النتيجة بصيغة JSON فقط بدون أي نص إضافي على هذا الشكل:
+أرجع JSON صالح فقط بدون أي نص خارجي:
 {{
+  "detected_columns": ["اللقب والاسم", "التقويم المستمر", "الفرض", "الاختبار"],
   "results": [
     {{
       "student_id": 1,
+      "matched_name": "اللقب والاسم كما ظهر في الورقة",
       "eval_grade": "15",
       "test1_grade": "13.5",
-      "test2_grade": "14",
+      "test2_grade": "",
       "exam_grade": "14.5",
-      "confidence": 0.95,
+      "confidence": 0.96,
       "note": ""
     }}
   ]
 }}"""
     else:
-        prompt = f"""أنت خبير دقيق في قراءة كشوف النقاط المدرسية الجزائرية المكتوبة بخط اليد.
-المطلوب: استخراج علامات التلاميذ من الصورة المرفقة ومطابقتها مع قائمة التلاميذ التالية بدقة عالية.
-السلم الأقصى للعلامة هو: {max_grade}.
-إذا كان التلميذ غائباً (غ / غائب / abs) اكتب "غ".
-إذا لم تجد علامة للتلميذ اتركها "".
-أعطِ لكل علامة درجة ثقة (confidence) بين 0.0 و 1.0 (اجعلها أقل من 0.85 إذا كان خط اليد غير واضح أو به شطب).
+        col_ar = COLUMN_LABELS_AR.get(target_column, target_column)
+        prompt = f"""أنت خبير فائق الدقة في قراءة كشوف النقاط المدرسية الجزائرية (كشوف الرقمنة أو الكشوف الورقية المكتوبة بخط اليد).
 
-قائمة التلاميذ:
+المطلوب بدقة: استخراج علامات عمود واحد فقط وهو: **{col_ar}** (وتجاهل باقي الأعمدة تماماً إذا كانت الورقة تحتوي عدة أعمدة!).
+
+قواعد صارمة لضمان وضع كل علامة في مكانها الصحيح 100%:
+1. اقرأ رأس الجدول من اليمين إلى اليسار (RTL)، حدّد العمود الموافق لـ **{col_ar}** فقط، واذكر العناوين المكتشفة في "detected_columns".
+2. طابق كل سطر بالتلميذ الموافق له عبر **الاسم واللقب** وأيضاً **الرقم التسلسلي (order)**. لا تُزح الصفوف أبداً عند وجود سطر فارغ أو تلميذ غائب!
+3. إذا لم يكن التلميذ موجوداً في هذه الصفحة أو كانت خانته فارغة اترك "extracted_grade": "".
+4. السلم الأقصى للعلامة هو {max_grade}. انتبه للفاصلة العشرية (.25 / .5 / .75) مثل 13.5 و 09.25.
+5. للغائب اكتب "غ"، وللمعفى اكتب "معفى".
+6. اجعل confidence أقل من 0.85 إذا كان الرقم غير واضح أو مشطوباً مع ذكر السبب في note.
+
+قائمة تلاميذ الفوج:
 {json.dumps(student_roster, ensure_ascii=False)}
 
-أرجع النتيجة بصيغة JSON فقط بدون أي نص إضافي على هذا الشكل:
+أرجع JSON صالح فقط بدون أي نص خارجي:
 {{
+  "detected_columns": ["اللقب والاسم", "{col_ar}"],
   "results": [
     {{
       "student_id": 1,
+      "matched_name": "اللقب والاسم كما ظهر في الورقة",
       "extracted_grade": "14.5",
       "confidence": 0.96,
       "note": ""
@@ -137,26 +217,69 @@ async def _call_gemini_vision(
         {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}},
     ]
     parsed, _provider_used = await generate_vision_json(
-        parts, temperature=0.1, gemini_override=api_key, timeout=60.0
+        parts, temperature=0.05, gemini_override=api_key, timeout=60.0
     )
     raw_results = parsed.get("results", [])
+    detected_columns = parsed.get("detected_columns", [])
+    if not isinstance(detected_columns, list):
+        detected_columns = []
 
-    by_id = {r["student_id"]: r for r in raw_results if "student_id" in r}
+    by_id: Dict[int, Dict[str, Any]] = {}
+    by_name: Dict[str, Dict[str, Any]] = {}
+    for r in raw_results:
+        if not isinstance(r, dict):
+            continue
+        sid = r.get("student_id")
+        if sid is not None:
+            try:
+                by_id[int(sid)] = r
+            except (TypeError, ValueError):
+                pass
+        mname = _normalize_ar_name(r.get("matched_name", ""))
+        if mname:
+            by_name[mname] = r
+
     final_results = []
     flagged = 0
     matched = 0
 
     for st in students:
-        r = by_id.get(st["id"], {})
-        conf = float(r.get("confidence", 0.9))
+        r = by_id.get(st["id"])
+        if not r:
+            full_norm = _normalize_ar_name(f"{st['last_name']} {st['first_name']}")
+            rev_norm = _normalize_ar_name(f"{st['first_name']} {st['last_name']}")
+            r = by_name.get(full_norm) or by_name.get(rev_norm) or {}
+
+        try:
+            conf = float(r.get("confidence", 0.9))
+        except (TypeError, ValueError):
+            conf = 0.85
+        conf = max(0.0, min(1.0, conf))
+        notes: List[str] = []
+        if r.get("note"):
+            notes.append(str(r.get("note")).strip())
 
         if target_column == "all":
-            _, ev = parse_grade_value(str(r.get("eval_grade", "")), max_grade)
-            _, t1 = parse_grade_value(str(r.get("test1_grade", "")), max_grade) if level != "primary" else (None, "")
-            _, t2 = parse_grade_value(str(r.get("test2_grade", "")), max_grade) if (level != "primary" and has_test2) else (None, "")
-            _, ex = parse_grade_value(str(r.get("exam_grade", "")), max_grade)
+            ev, s_ev, n_ev = _safe_parse_scanned_grade(r.get("eval_grade", ""), max_grade)
+            t1, s_t1, n_t1 = (
+                _safe_parse_scanned_grade(r.get("test1_grade", ""), max_grade)
+                if level != "primary"
+                else ("", False, "")
+            )
+            t2, s_t2, n_t2 = (
+                _safe_parse_scanned_grade(r.get("test2_grade", ""), max_grade)
+                if (level != "primary" and has_test2)
+                else ("", False, "")
+            )
+            ex, s_ex, n_ex = _safe_parse_scanned_grade(r.get("exam_grade", ""), max_grade)
+            for n in (n_ev, n_t1, n_t2, n_ex):
+                if n:
+                    notes.append(n)
+            any_suspect = any([s_ev, s_t1, s_t2, s_ex])
+            if any_suspect:
+                conf = min(conf, 0.72)
             has_any = any([ev, t1, t2, ex])
-            needs_review = bool(has_any and conf < 0.85)
+            needs_review = bool(any_suspect or (has_any and conf < 0.85))
             if has_any:
                 matched += 1
             if needs_review:
@@ -172,12 +295,15 @@ async def _call_gemini_vision(
                 "exam_grade": ex,
                 "confidence": round(conf, 2),
                 "needs_review": needs_review,
-                "note": r.get("note", ""),
+                "note": " • ".join(notes),
             })
         else:
-            raw_grade = str(r.get("extracted_grade", "")).strip()
-            _, norm_grade = parse_grade_value(raw_grade, max_grade)
-            needs_review = bool(norm_grade and conf < 0.85)
+            norm_grade, suspect, warn_note = _safe_parse_scanned_grade(r.get("extracted_grade", ""), max_grade)
+            if warn_note:
+                notes.append(warn_note)
+            if suspect:
+                conf = min(conf, 0.72)
+            needs_review = bool(suspect or (norm_grade and conf < 0.85))
             if norm_grade:
                 matched += 1
             if needs_review:
@@ -189,12 +315,13 @@ async def _call_gemini_vision(
                 "extracted_grade": norm_grade,
                 "confidence": round(conf, 2),
                 "needs_review": needs_review,
-                "note": r.get("note", ""),
+                "note": " • ".join(notes),
             })
 
     return {
         "mode": "gemini_ai",
         "target_column": target_column,
+        "detected_columns": [str(c) for c in detected_columns[:10]],
         "matched_count": matched,
         "flagged_count": flagged,
         "results": final_results,
@@ -267,6 +394,7 @@ def _simulate_demo_ocr(
     return {
         "mode": "demo_simulator",
         "target_column": target_column,
+        "detected_columns": ["اللقب والاسم", "التقويم المستمر", "الفرض", "الاختبار"],
         "matched_count": len(results),
         "flagged_count": flagged,
         "results": results,
