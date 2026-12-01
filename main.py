@@ -673,9 +673,9 @@ def get_math_captcha():
 # ---------- Auth Routes ----------
 @app.post("/api/auth/register")
 def register(req: RegisterRequest, request: Request):
-    _enforce_rate_limit(request, "register", max_hits=8, window_seconds=600)
+    _enforce_rate_limit(request, "register", max_hits=15, window_seconds=600)
     _verify_math_captcha(req.captcha_token, req.captcha_answer)
-    email = req.email.strip().lower()
+    email = (req.email or "").strip().lower()
     if not re.match(r"^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$", email):
         raise HTTPException(status_code=400, detail="صيغة البريد الإلكتروني غير صالحة")
     domain = email.split("@")[-1]
@@ -683,39 +683,65 @@ def register(req: RegisterRequest, request: Request):
         raise HTTPException(status_code=400, detail="لا يُسمح بالتسجيل ببريد إلكتروني مؤقت أو وهمي")
     if len((req.full_name or "").strip()) < 2:
         raise HTTPException(status_code=400, detail="يرجى كتابة الاسم الكامل بشكل صحيح")
-    if len(req.password) < 6:
+    if len(req.password or "") < 6:
         raise HTTPException(status_code=400, detail="كلمة المرور يجب أن تتكون من 6 أحرف على الأقل")
-    with get_db() as conn:
-        exists = conn.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
-        if exists:
-            raise HTTPException(status_code=400, detail="البريد الإلكتروني مسجل مسبقاً")
-        cur = conn.execute(
-            """
-            INSERT INTO users (full_name, email, password_hash, phone, school_name, wilaya, level, subject, role, is_active, plan, scan_quota)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'teacher', 1, 'free', 20)
-            """,
-            (
-                req.full_name.strip(),
-                email,
-                hash_password(req.password),
-                req.phone.strip(),
-                req.school_name.strip(),
-                req.wilaya,
-                req.level,
-                req.subject.strip(),
-            ),
-        )
-        user_id = cur.lastrowid
-        _ensure_user_referral_code(conn, user_id)
-        if getattr(req, "ref_code", ""):
-            _apply_referral_bonus(conn, user_id, req.ref_code)
-        user = dict(
-            conn.execute(
+    try:
+        with get_db() as conn:
+            exists = conn.execute("SELECT id FROM users WHERE lower(email) = ?", (email,)).fetchone()
+            if exists:
+                raise HTTPException(status_code=400, detail="البريد الإلكتروني مسجل مسبقاً — يرجى تسجيل الدخول")
+            # Auto-heal PostgreSQL SERIAL sequence if out of sync after any backup restore
+            try:
+                from database import IS_POSTGRES
+                if IS_POSTGRES:
+                    conn.execute(
+                        "SELECT setval(pg_get_serial_sequence('users', 'id'), COALESCE((SELECT MAX(id) FROM users), 1), true)"
+                    )
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            cur = conn.execute(
+                """
+                INSERT INTO users (full_name, email, password_hash, phone, school_name, wilaya, level, subject, role, is_active, plan, scan_quota)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'teacher', 1, 'free', 20)
+                """,
+                (
+                    (req.full_name or "").strip(),
+                    email,
+                    hash_password(req.password),
+                    (req.phone or "").strip(),
+                    (req.school_name or "").strip(),
+                    (req.wilaya or "الجزائر").strip() or "الجزائر",
+                    (req.level or "middle").strip() or "middle",
+                    (req.subject or "").strip(),
+                ),
+            )
+            user_id = cur.lastrowid
+            if not user_id:
+                row_id = conn.execute("SELECT id FROM users WHERE lower(email) = ?", (email,)).fetchone()
+                user_id = row_id["id"] if row_id else None
+            if not user_id:
+                raise RuntimeError("تعذر استرجاع معرف الحساب الجديد بعد التسجيل")
+            try:
+                _ensure_user_referral_code(conn, user_id)
+                if getattr(req, "ref_code", ""):
+                    _apply_referral_bonus(conn, user_id, req.ref_code)
+            except Exception:
+                pass
+            urow = conn.execute(
                 f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?",
                 (user_id,),
             ).fetchone()
-        )
-    return {"token": create_token(user_id, email), "user": user}
+            if not urow:
+                raise RuntimeError("تعذر تحميل بيانات الحساب الجديد")
+            user = dict(urow)
+        return {"token": create_token(user_id, email), "user": user}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"تعذر إتمام التسجيل حالياً: {type(exc).__name__}: {exc}")
 
 
 @app.post("/api/auth/login")
