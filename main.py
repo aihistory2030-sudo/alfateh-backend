@@ -2498,6 +2498,7 @@ class GenerateBemExamRequest(BaseModel):
     duration: str = "ساعة ونصف (01 سا و 30 د)"
     difficulty: str = "متوسط (مطابق للبيام)"
     extra_instructions: str = ""
+    reference_exam_id: Optional[int] = None
 
 
 class ExportBemDocxRequest(BaseModel):
@@ -2512,6 +2513,22 @@ async def api_generate_bem_exam(
     user=Depends(get_current_user),
 ):
     ensure_trial_available(user)
+    merged_extra = req.extra_instructions or ""
+    if req.reference_exam_id:
+        try:
+            from reference_exams_db import get_reference_exam_by_id
+            with get_db() as conn:
+                ref_doc = get_reference_exam_by_id(conn, int(req.reference_exam_id))
+            if ref_doc and isinstance(ref_doc.get("exam_json"), dict):
+                ref_snippet = json.dumps(ref_doc["exam_json"], ensure_ascii=False)[:2200]
+                merged_extra = (
+                    f"{merged_extra}\n\n"
+                    f"موضوع مرجعي رسمي من قاعدة البيانات ({ref_doc.get('title', '')} — {ref_doc.get('structure_summary', '')}):\n"
+                    f"التزم التزاماً تاماً بنفس الهيكلة وتوزيع النقاط وأسلوب صياغة الأسئلة في هذا المرجع مع ابتكار أسئلة ومضامين جديدة غير منسوخة:\n"
+                    f"{ref_snippet}"
+                ).strip()
+        except Exception:
+            pass
     exam = await generate_bem_exam(
         subject=req.subject,
         grade_year=req.grade_year,
@@ -2520,7 +2537,7 @@ async def api_generate_bem_exam(
         topic=req.topic,
         duration=req.duration,
         difficulty=req.difficulty,
-        extra_instructions=req.extra_instructions,
+        extra_instructions=merged_extra,
         api_key_override=x_gemini_key,
     )
     with get_db() as conn:
@@ -4502,6 +4519,109 @@ def admin_ai_health(admin=Depends(require_admin)):
     from ai_router import configured_providers_summary
     summary = configured_providers_summary()
     return {"ok": True, "providers": summary}
+
+
+# ---------- Official Reference Exams Database (قاعدة بيانات المواضيع المرجعية الرسمية) ----------
+class CreateReferenceExamRequest(BaseModel):
+    title: str
+    level: str = "middle"
+    grade_year: str = "السنة الرابعة متوسط (BEM)"
+    subject: str = "التاريخ والجغرافيا"
+    exam_type: str = "مرجع رسمي"
+    session_year: str = "2025 / 2026"
+    duration: str = "ساعة ونصف (01 سا و 30 د)"
+    max_grade: int = 20
+    structure_summary: str = ""
+    exam_json: Dict[str, Any]
+
+
+@app.get("/api/reference-exams")
+def list_reference_exams(
+    level: str = "",
+    subject: str = "",
+    q: str = "",
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    from reference_exams_db import ensure_reference_exams_table
+    with get_db() as conn:
+        ensure_reference_exams_table(conn)
+        clauses = ["1=1"]
+        params: List[Any] = []
+        if level:
+            clauses.append("level = ?")
+            params.append(level)
+        if subject:
+            clauses.append("subject = ?")
+            params.append(subject)
+        rows = conn.execute(
+            f"SELECT * FROM reference_exams WHERE {' AND '.join(clauses)} ORDER BY id ASC",
+            tuple(params),
+        ).fetchall()
+    items = []
+    q_low = (q or "").strip().lower()
+    for r in rows:
+        d = dict(r)
+        if q_low and q_low not in f"{d.get('title','')} {d.get('subject','')} {d.get('grade_year','')} {d.get('structure_summary','')}".lower():
+            continue
+        try:
+            d["exam_json"] = json.loads(d["exam_json"])
+        except Exception:
+            d["exam_json"] = {}
+        items.append(d)
+    return {"items": items}
+
+
+@app.post("/api/reference-exams")
+def create_reference_exam(
+    body: CreateReferenceExamRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    from reference_exams_db import ensure_reference_exams_table
+    if len((body.title or "").strip()) < 3:
+        raise HTTPException(status_code=400, detail="يرجى كتابة عنوان واضح للموضوع المرجعي")
+    slug = f"custom-{user['id']}-{int(datetime.utcnow().timestamp())}"
+    with get_db() as conn:
+        ensure_reference_exams_table(conn)
+        cur = conn.execute(
+            """
+            INSERT INTO reference_exams
+            (slug, title, level, grade_year, subject, exam_type, session_year, duration, max_grade, structure_summary, exam_json, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                slug,
+                body.title.strip(),
+                body.level,
+                body.grade_year.strip(),
+                body.subject.strip(),
+                body.exam_type.strip(),
+                body.session_year.strip(),
+                int(body.max_grade or 20) if False else body.duration.strip(),
+                int(body.max_grade or 20),
+                body.structure_summary.strip(),
+                json.dumps(body.exam_json, ensure_ascii=False),
+                user["id"],
+            ),
+        )
+        new_id = cur.lastrowid
+    return {"ok": True, "id": new_id, "message": "تم حفظ الموضوع في قاعدة البيانات المرجعية بنجاح ✓"}
+
+
+@app.delete("/api/reference-exams/{ref_id}")
+def delete_reference_exam(
+    ref_id: int,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    from reference_exams_db import ensure_reference_exams_table
+    with get_db() as conn:
+        ensure_reference_exams_table(conn)
+        row = conn.execute("SELECT id, created_by FROM reference_exams WHERE id = ?", (ref_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="الموضوع المرجعي غير موجود")
+        if user.get("role") != "admin" and int(row["created_by"] or 0) != int(user["id"]):
+            raise HTTPException(status_code=403, detail="لا يمكنك حذف مرجع رسمي غير منشأ من طرفك")
+        conn.execute("DELETE FROM reference_exams WHERE id = ?", (ref_id,))
+    return {"ok": True}
 
 
 # ---------- Serve Static Frontend on cPanel Passenger (when deployed on alfateh.iiwjhsai.org) ----------
