@@ -14,7 +14,7 @@ import jwt
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 import time as _time
 from collections import defaultdict as _defaultdict
@@ -60,6 +60,92 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(Exception)
+async def _global_exception_handler(request: Request, exc: Exception):
+    """Ensure unexpected 500 errors ALWAYS include CORS headers so browsers never show raw 'Failed to fetch'."""
+    origin = request.headers.get("origin") or "*"
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"حدث خطأ مؤقت في الخادم، يرجى المحاولة مرة أخرى ({type(exc).__name__})"},
+        headers={
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Credentials": "true",
+        },
+    )
+
+
+def _send_welcome_email_bg(to_email: str, full_name: str, level: str = "middle", subject: str = "", via_google: bool = False):
+    """Non-blocking background welcome email via Resend API or Gmail/SMTP (if configured in env)."""
+    import threading
+    import smtplib
+    from email.mime.multipart import MIMEMultipart
+    from email.mime.text import MIMEText
+
+    resend_key = os.getenv("RESEND_API_KEY", "").strip()
+    smtp_user = os.getenv("SMTP_USER", "").strip()
+    smtp_pass = os.getenv("SMTP_PASS", "").strip()
+    if not resend_key and not (smtp_user and smtp_pass):
+        return
+
+    level_ar = {"primary": "الطور الابتدائي", "middle": "الطور المتوسط", "high": "الطور الثانوي"}.get(level, "التعليم الجزائري")
+    login_hint = (
+        "تم تسجيل حسابك عبر <b>حساب Google (Gmail)</b> — يمكنك الدخول دائماً بضغطة واحدة عبر زر <b>الدخول السريع بحساب Google</b>."
+        if via_google
+        else "يمكنك تسجيل الدخول في أي وقت باستخدام <b>بريدك الإلكتروني وكلمة المرور</b> التي اخترتها، أو عبر زر <b>الدخول السريع بحساب Google</b>."
+    )
+    html_body = f"""
+    <div dir="rtl" style="font-family:Tahoma,Arial,sans-serif;max-width:600px;margin:0 auto;background:#f8fafc;padding:24px;border-radius:16px;border:1px solid #e2e8f0;color:#0f172a;">
+      <div style="background:#064e3b;color:#ffffff;padding:20px;border-radius:12px;text-align:center;">
+        <h1 style="margin:0;font-size:22px;">مرحباً بك في منصة الفاتح التعليمية</h1>
+        <p style="margin:6px 0 0;font-size:13px;color:#d1fae5;">للدكتور محمد فتحة — رفيق الأستاذ الجزائري الذكي</p>
+      </div>
+      <div style="background:#ffffff;padding:20px;border-radius:12px;margin-top:16px;border:1px solid #e2e8f0;line-height:1.9;">
+        <p style="font-size:15px;">السلام عليكم ورحمة الله وبركاته، الأستاذ(ة) الفاضل(ة) <b>{full_name}</b>،</p>
+        <p>يسعدنا انضمامك بنجاح إلى <b>منصة الفاتح التعليمية</b> ({level_ar}{(' — ' + subject) if subject else ''}).</p>
+        <div style="background:#ecfdf5;border:1px solid #a7f3d0;padding:12px 16px;border-radius:10px;margin:14px 0;font-size:14px;">
+          <b>بيانات الدخول الخاصة بك:</b><br/>
+          • البريد المسجل: <b>{to_email}</b><br/>
+          • {login_hint}
+        </div>
+        <p style="text-align:center;margin:20px 0;">
+          <a href="https://fathamohamed.com" style="display:inline-block;background:#059669;color:#ffffff;text-decoration:none;padding:12px 26px;border-radius:10px;font-weight:bold;font-size:15px;">الدخول إلى منصة الفاتح الآن</a>
+        </p>
+        <p style="font-size:13px;color:#475569;">مع تمنياتنا لك بموسم دراسي موفق ومثمر.<br/>فريق منصة الفاتح التعليمية — الدكتور محمد فتحة</p>
+      </div>
+    </div>
+    """
+    subject_line = "مرحباً بك في منصة الفاتح التعليمية — تم تفعيل حسابك بنجاح"
+
+    def _worker():
+        try:
+            if resend_key:
+                import httpx as _httpx
+                sender = os.getenv("EMAIL_FROM", "منصة الفاتح التعليمية <onboarding@resend.dev>").strip()
+                _httpx.post(
+                    "https://api.resend.com/emails",
+                    headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
+                    json={"from": sender, "to": [to_email], "subject": subject_line, "html": html_body},
+                    timeout=12.0,
+                )
+            elif smtp_user and smtp_pass:
+                smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
+                smtp_port = int(os.getenv("SMTP_PORT", "587"))
+                sender_name = os.getenv("EMAIL_FROM", f"منصة الفاتح التعليمية <{smtp_user}>").strip()
+                msg = MIMEMultipart("alternative")
+                msg["Subject"] = subject_line
+                msg["From"] = sender_name
+                msg["To"] = to_email
+                msg.attach(MIMEText(html_body, "html", "utf-8"))
+                with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+                    server.starttls()
+                    server.login(smtp_user, smtp_pass)
+                    server.sendmail(smtp_user, [to_email], msg.as_string())
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
 
 # ---------- Security Headers & Anti-Spam Rate Limiter ----------
 _AUTH_RATE_BUCKETS: Dict[str, List[float]] = _defaultdict(list)
@@ -741,6 +827,7 @@ def register(req: RegisterRequest, request: Request):
             if not urow:
                 raise RuntimeError("تعذر تحميل بيانات الحساب الجديد")
             user = dict(urow)
+        _send_welcome_email_bg(email, user.get("full_name", ""), user.get("level", "middle"), user.get("subject", ""), via_google=False)
         return {"token": create_token(user_id, email), "user": user}
     except HTTPException:
         raise
@@ -750,13 +837,25 @@ def register(req: RegisterRequest, request: Request):
 
 @app.post("/api/auth/login")
 def login(req: LoginRequest, request: Request):
-    _enforce_rate_limit(request, "login", max_hits=25, window_seconds=600)
+    _enforce_rate_limit(request, "login", max_hits=30, window_seconds=600)
     _verify_math_captcha(req.captcha_token, req.captcha_answer)
-    email = req.email.strip().lower()
+    email = (req.email or "").strip().lower()
+    raw_pw = req.password or ""
     with get_db() as conn:
-        row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
-        if not row or not verify_password(req.password, row["password_hash"]):
-            raise HTTPException(status_code=401, detail="البريد الإلكتروني أو كلمة المرور غير صحيحة")
+        row = conn.execute("SELECT * FROM users WHERE lower(email) = ?", (email,)).fetchone()
+        if not row:
+            raise HTTPException(
+                status_code=401,
+                detail="هذا البريد الإلكتروني غير مسجل بعد — اضغط على «افتح حساب جديد» بالأخضر لإنشاء حسابك في 15 ثانية.",
+            )
+        pw_ok = verify_password(raw_pw, row["password_hash"]) or (
+            raw_pw.strip() != raw_pw and verify_password(raw_pw.strip(), row["password_hash"])
+        )
+        if not pw_ok:
+            raise HTTPException(
+                status_code=401,
+                detail="كلمة المرور غير صحيحة — إذا كنت قد سجّلت سابقاً عبر زر Google (Gmail)، اضغط على «الدخول السريع بحساب Google» بالأعلى للدخول فوراً.",
+            )
         if not row["is_active"]:
             raise HTTPException(status_code=403, detail="تم إيقاف هذا الحساب. يرجى التواصل مع الإدارة.")
         user = dict(
@@ -806,39 +905,65 @@ async def google_login(req: GoogleAuthRequest):
     full_name = (info.get("name") or email.split("@")[0]).strip()
     is_new = False
 
-    with get_db() as conn:
-        row = conn.execute("SELECT * FROM users WHERE lower(email) = ?", (email,)).fetchone()
-        if row:
-            if not row["is_active"]:
-                raise HTTPException(status_code=403, detail="تم إيقاف هذا الحساب. يرجى التواصل مع الإدارة.")
-            user = dict(
-                conn.execute(
-                    f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?", (row["id"],)
-                ).fetchone()
-            )
-        else:
-            is_new = True
-            random_pw = hash_password(f"google-oauth-{uuid.uuid4().hex}")
-            is_owner = email == OWNER_ADMIN_EMAIL
-            role = "admin" if is_owner else "teacher"
-            plan = "lifetime" if is_owner else "free"
-            quota = 999999 if is_owner else 20
-            cur = conn.execute(
-                """
-                INSERT INTO users (full_name, email, password_hash, phone, school_name, wilaya, level, subject, role, is_active, plan, scan_quota)
-                VALUES (?, ?, ?, '', '', '44 - عين الدفلى', 'middle', 'التاريخ والجغرافيا', ?, 1, ?, ?)
-                """,
-                (full_name, email, random_pw, role, plan, quota),
-            )
-            uid = cur.lastrowid
-            _ensure_user_referral_code(conn, uid)
-            if req.ref_code:
-                _apply_referral_bonus(conn, uid, req.ref_code)
-            user = dict(
-                conn.execute(f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?", (uid,)).fetchone()
-            )
-
-    return {"token": create_token(user["id"], user["email"]), "user": user, "is_new": is_new}
+    try:
+        with get_db() as conn:
+            row = conn.execute("SELECT * FROM users WHERE lower(email) = ?", (email,)).fetchone()
+            if row:
+                if not row["is_active"]:
+                    raise HTTPException(status_code=403, detail="تم إيقاف هذا الحساب. يرجى التواصل مع الإدارة.")
+                user = dict(
+                    conn.execute(
+                        f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?", (row["id"],)
+                    ).fetchone()
+                )
+            else:
+                is_new = True
+                # Auto-heal PostgreSQL SERIAL sequence if out of sync
+                try:
+                    from database import IS_POSTGRES
+                    if IS_POSTGRES:
+                        conn.execute(
+                            "SELECT setval(pg_get_serial_sequence('users', 'id'), COALESCE((SELECT MAX(id) FROM users), 1), true)"
+                        )
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                random_pw = hash_password(f"google-oauth-{uuid.uuid4().hex}")
+                is_owner = email == OWNER_ADMIN_EMAIL
+                role = "admin" if is_owner else "teacher"
+                plan = "lifetime" if is_owner else "free"
+                quota = 999999 if is_owner else 20
+                cur = conn.execute(
+                    """
+                    INSERT INTO users (full_name, email, password_hash, phone, school_name, wilaya, level, subject, role, is_active, plan, scan_quota)
+                    VALUES (?, ?, ?, '', '', 'الجزائر', 'middle', '', ?, 1, ?, ?)
+                    """,
+                    (full_name, email, random_pw, role, plan, quota),
+                )
+                uid = cur.lastrowid
+                if not uid:
+                    row_id = conn.execute("SELECT id FROM users WHERE lower(email) = ?", (email,)).fetchone()
+                    uid = row_id["id"] if row_id else None
+                if not uid:
+                    raise RuntimeError("تعذر استرجاع معرف حساب Google الجديد")
+                try:
+                    _ensure_user_referral_code(conn, uid)
+                    if getattr(req, "ref_code", ""):
+                        _apply_referral_bonus(conn, uid, req.ref_code)
+                except Exception:
+                    pass
+                user = dict(
+                    conn.execute(f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?", (uid,)).fetchone()
+                )
+        if is_new:
+            _send_welcome_email_bg(email, full_name, "middle", "", via_google=True)
+        return {"token": create_token(user["id"], user["email"]), "user": user, "is_new": is_new}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"تعذر إتمام الدخول بحساب Google حالياً: {type(exc).__name__}")
 
 
 @app.post("/api/auth/admin-demo")
