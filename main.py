@@ -1101,7 +1101,7 @@ def list_classes(user=Depends(get_current_user)):
             SELECT {', '.join('c.' + col.strip() for col in CLASS_PUBLIC_COLS.split(','))},
                    (SELECT COUNT(*) FROM students s WHERE s.class_id = c.id) AS student_count,
                    (SELECT COUNT(*) FROM students s WHERE s.class_id = c.id AND s.average IS NOT NULL) AS graded_count,
-                   (SELECT ROUND(AVG(s.average), 2) FROM students s WHERE s.class_id = c.id AND s.average IS NOT NULL) AS class_average,
+                   (SELECT ROUND(CAST(AVG(s.average) AS NUMERIC), 2) FROM students s WHERE s.class_id = c.id AND s.average IS NOT NULL) AS class_average,
                    (SELECT COUNT(*) FROM scan_logs sl WHERE sl.class_id = c.id) AS scan_count
             FROM classes c
             WHERE c.user_id = ?
@@ -1340,7 +1340,7 @@ def list_workbooks(user=Depends(get_current_user)):
             SELECT {', '.join('c.' + col.strip() for col in CLASS_PUBLIC_COLS.split(','))},
                    (SELECT COUNT(*) FROM students s WHERE s.class_id = c.id) AS student_count,
                    (SELECT COUNT(*) FROM students s WHERE s.class_id = c.id AND s.average IS NOT NULL) AS graded_count,
-                   (SELECT ROUND(AVG(s.average), 2) FROM students s WHERE s.class_id = c.id AND s.average IS NOT NULL) AS class_average,
+                   (SELECT ROUND(CAST(AVG(s.average) AS NUMERIC), 2) FROM students s WHERE s.class_id = c.id AND s.average IS NOT NULL) AS class_average,
                    (SELECT COUNT(*) FROM scan_logs sl WHERE sl.class_id = c.id) AS scan_count
             FROM classes c
             WHERE c.user_id = ?
