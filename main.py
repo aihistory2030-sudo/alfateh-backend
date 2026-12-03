@@ -137,6 +137,8 @@ def _send_welcome_email_bg(to_email: str, full_name: str, level: str = "middle",
                 msg["Subject"] = subject_line
                 msg["From"] = sender_name
                 msg["To"] = to_email
+                msg["Reply-To"] = os.getenv("SUPPORT_EMAIL", "support@fathamohamed.com")
+                msg["Auto-Submitted"] = "auto-generated"
                 msg.attach(MIMEText(html_body, "html", "utf-8"))
                 with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
                     server.starttls()
@@ -722,6 +724,26 @@ DISPOSABLE_SPAM_DOMAINS = {
     "fakeinbox.com", "mohmal.com", "emailondeck.com",
 }
 
+COMMON_EMAIL_DOMAIN_TYPOS = {
+    "gamil.com": "gmail.com",
+    "gmial.com": "gmail.com",
+    "gmal.com": "gmail.com",
+    "gmaill.com": "gmail.com",
+    "gmail.co": "gmail.com",
+    "gmail.con": "gmail.com",
+    "gmail.cm": "gmail.com",
+    "gmail.om": "gmail.com",
+    "gmil.com": "gmail.com",
+    "gnail.com": "gmail.com",
+    "gmailcom": "gmail.com",
+    "yaho.com": "yahoo.com",
+    "yahooo.com": "yahoo.com",
+    "yahoo.co": "yahoo.com",
+    "hotmal.com": "hotmail.com",
+    "hotmial.com": "hotmail.com",
+    "outlok.com": "outlook.com",
+}
+
 
 def _verify_math_captcha(token: str, answer: str):
     tok = (token or "").strip()
@@ -769,6 +791,12 @@ def register(req: RegisterRequest, request: Request):
     if not re.match(r"^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$", email):
         raise HTTPException(status_code=400, detail="صيغة البريد الإلكتروني غير صالحة")
     domain = email.split("@")[-1]
+    if domain in COMMON_EMAIL_DOMAIN_TYPOS:
+        fixed_domain = COMMON_EMAIL_DOMAIN_TYPOS[domain]
+        raise HTTPException(
+            status_code=400,
+            detail=f"يبدو أن هناك خطأ إملائياً في البريد الإلكتروني (@{domain}) — هل تقصد @{fixed_domain}؟ يرجى تصحيحه ثم إعادة المحاولة.",
+        )
     if domain in DISPOSABLE_SPAM_DOMAINS:
         raise HTTPException(status_code=400, detail="لا يُسمح بالتسجيل ببريد إلكتروني مؤقت أو وهمي")
     if len((req.full_name or "").strip()) < 2:
@@ -3109,6 +3137,74 @@ async def api_generate_active_learning(
     return res
 
 
+@app.post("/api/active-learning/analyze-lesson")
+async def api_analyze_lesson_for_active_learning(
+    file: UploadFile = File(...),
+    subject: str = Form("التاريخ والجغرافيا"),
+    grade_year: str = Form("السنة الرابعة متوسط"),
+    x_gemini_key: Optional[str] = Header(default=None),
+    user=Depends(get_current_user),
+):
+    """Analyze a photographed notebook/textbook page or uploaded PDF/DOCX/TXT lesson file for Active Learning."""
+    import base64
+    from ai_router import generate_text_json, generate_vision_json, has_any_ai_key
+
+    raw_bytes = await file.read()
+    if not raw_bytes or len(raw_bytes) > 15 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="الملف فارغ أو يتجاوز الحد المسموح (15 ميغابايت)")
+
+    fname = (file.filename or "").lower()
+    ctype = (file.content_type or "").lower()
+    is_image = ctype.startswith("image/") or fname.endswith((".jpg", ".jpeg", ".png", ".webp"))
+
+    prompt = f"""أنت أستاذ جزائري خبير في طرائق التعلم النشط. حلّل محتوى صفحة الكراس / الدرس المرفقة لمادة {subject} ({grade_year}) واستخرج منه ما يلي بدقة لإنشاء استراتيجيات تعلم نشط فعالة:
+أرجع JSON صالحاً فقط بدون أي نص خارج JSON:
+{{
+  "lesson_element": "عنوان الدرس أو العنصر الرئيسي المستهدف من الصفحة (سطر واحد واضح)",
+  "target_product": "المنتج المنتظر الذي سينجزه التلاميذ في الأفواج (مثال: جدول مقارنة / خريطة ذهنية / استخلاص 3 نتائج / حل وضعية)",
+  "key_concepts": ["مفهوم 1", "مفهوم 2", "مفهوم 3", "مفهوم 4"],
+  "summary": "ملخص مركز للدرس في سطرين"
+}}"""
+
+    try:
+        if is_image:
+            if not has_any_ai_key(x_gemini_key, vision_required=True):
+                raise HTTPException(status_code=503, detail="خدمة تحليل الصور غير مفعلة حالياً.")
+            mime = ctype if ctype.startswith("image/") else ("image/png" if fname.endswith(".png") else "image/jpeg")
+            parts = [
+                {"text": prompt},
+                {"inline_data": {"mime_type": mime, "data": base64.b64encode(raw_bytes).decode("ascii")}},
+            ]
+            parsed, provider = await generate_vision_json(parts, temperature=0.25, gemini_override=x_gemini_key, timeout=35.0)
+        else:
+            if fname.endswith(".pdf") or "pdf" in ctype:
+                extracted = _extract_pdf_text(raw_bytes)
+            elif fname.endswith(".docx") or "wordprocessingml" in ctype:
+                extracted = _extract_docx_text(raw_bytes)
+            else:
+                extracted = raw_bytes.decode("utf-8", errors="ignore")
+            extracted = (extracted or "").strip()[:12000]
+            if len(extracted) < 20:
+                raise HTTPException(status_code=400, detail="تعذر استخراج نص كافٍ من الملف. جرّب رفع صورة واضحة للصفحة أو ملف PDF/Word نصي.")
+            parsed, provider = await generate_text_json(
+                f"{prompt}\n\nمحتوى الدرس المرفق:\n{extracted}",
+                temperature=0.25,
+                gemini_override=x_gemini_key,
+                timeout=30.0,
+            )
+        return {
+            "lesson_element": str(parsed.get("lesson_element") or "").strip(),
+            "target_product": str(parsed.get("target_product") or "").strip(),
+            "key_concepts": [str(x).strip() for x in (parsed.get("key_concepts") or []) if str(x).strip()][:8],
+            "summary": str(parsed.get("summary") or "").strip(),
+            "provider": provider,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"تعذر تحليل ملف/صورة الدرس حالياً: {exc}")
+
+
 # ---------- Paid Subscriptions (3 Free Trials + 3 BaridiMob Packages) ----------
 BILLING_PLANS: Dict[str, Dict[str, Any]] = {
     "monthly": {
@@ -4354,6 +4450,37 @@ class GenerateClassroomQuizRequest(BaseModel):
     grade_year: str
     topic: str
     question_count: int = 8
+    reserve_count: int = 4
+
+
+def _clean_quiz_questions(raw_questions: Any) -> List[Dict[str, Any]]:
+    cleaned = []
+    if not isinstance(raw_questions, list):
+        return cleaned
+    for q in raw_questions:
+        if not isinstance(q, dict):
+            continue
+        opts = q.get("options") if isinstance(q.get("options"), list) else []
+        if len(opts) < 2:
+            continue
+        try:
+            c_idx = int(q.get("correct_index", 0))
+        except Exception:
+            c_idx = 0
+        if c_idx < 0 or c_idx >= len(opts):
+            c_idx = 0
+        q_text = str(q.get("question") or "").strip()
+        if not q_text:
+            continue
+        cleaned.append(
+            {
+                "question": q_text,
+                "options": [str(o).strip() for o in opts[:4]],
+                "correct_index": c_idx,
+                "explanation": str(q.get("explanation") or "").strip(),
+            }
+        )
+    return cleaned
 
 
 @app.post("/api/quiz/generate")
@@ -4364,11 +4491,13 @@ async def api_generate_classroom_quiz(
 ):
     from ai_router import generate_text_json, has_any_ai_key
     q_count = max(4, min(12, int(body.question_count or 8)))
+    r_count = max(2, min(6, int(body.reserve_count or 4)))
+    total_count = q_count + r_count
     if not has_any_ai_key(x_gemini_key, vision_required=False):
         raise HTTPException(status_code=503, detail="مفاتيح الذكاء الاصطناعي غير مفعلة حالياً.")
-    prompt = f"""أنت أستاذ جزائري خبير. أنشئ مسابقة صفّية تفاعلية (اختيار من متعدد QCM) من {q_count} أسئلة شيّقة ومتدرجة الصعوبة لتلاميذ {body.grade_year} في مادة {body.subject} حول موضوع: «{body.topic}».
+    prompt = f"""أنت أستاذ جزائري خبير. أنشئ مسابقة صفّية تفاعلية (اختيار من متعدد QCM) من {total_count} سؤالاً شيّقاً ومتنوعاً ومتدرج الصعوبة لتلاميذ {body.grade_year} في مادة {body.subject} حول موضوع: «{body.topic}».
 الشروط:
-- كل سؤال له 4 خيارات قصيرة وواضحة ومحددة.
+- كل سؤال له 4 خيارات قصيرة وواضحة ومحددة دون تكرار بين الأسئلة.
 - حدّد رقم الإجابة الصحيحة بدقة (`correct_index` من 0 إلى 3) مع شرح مختصر من سطر واحد (`explanation`).
 - أرجع JSON صالحاً فقط:
 {{
@@ -4384,36 +4513,113 @@ async def api_generate_classroom_quiz(
 }}"""
     try:
         parsed, provider = await generate_text_json(
-            prompt, temperature=0.45, gemini_override=x_gemini_key, timeout=30.0
+            prompt, temperature=0.45, gemini_override=x_gemini_key, timeout=35.0
         )
-        questions = parsed.get("questions") or []
-        cleaned = []
-        for q in questions[:q_count]:
-            if not isinstance(q, dict):
-                continue
-            opts = q.get("options") if isinstance(q.get("options"), list) else []
-            if len(opts) < 2:
-                continue
-            c_idx = int(q.get("correct_index", 0))
-            if c_idx < 0 or c_idx >= len(opts):
-                c_idx = 0
-            cleaned.append(
-                {
-                    "question": str(q.get("question") or "").strip(),
-                    "options": [str(o).strip() for o in opts[:4]],
-                    "correct_index": c_idx,
-                    "explanation": str(q.get("explanation") or "").strip(),
-                }
-            )
+        cleaned = _clean_quiz_questions(parsed.get("questions") or [])
         if not cleaned:
             raise ValueError("لم يتم توليد أسئلة صالحة")
+        main_qs = cleaned[:q_count]
+        reserve_qs = cleaned[q_count:]
         return {
             "title": str(parsed.get("title") or f"مسابقة {body.subject}: {body.topic}"),
             "provider": provider,
-            "questions": cleaned,
+            "questions": main_qs,
+            "reserve_questions": reserve_qs,
         }
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"تعذر توليد المسابقة: {exc}")
+
+
+@app.post("/api/quiz/generate-from-file")
+async def api_generate_classroom_quiz_from_file(
+    file: UploadFile = File(...),
+    subject: str = Form("التاريخ والجغرافيا"),
+    grade_year: str = Form("السنة الرابعة متوسط"),
+    topic: str = Form(""),
+    question_count: int = Form(8),
+    reserve_count: int = Form(4),
+    x_gemini_key: Optional[str] = Header(default=None),
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Analyze a photographed notebook/textbook page or uploaded PDF/DOCX/TXT lesson file and generate Live Quiz questions + reserve swap questions."""
+    import base64
+    from ai_router import generate_text_json, generate_vision_json, has_any_ai_key
+
+    raw_bytes = await file.read()
+    if not raw_bytes or len(raw_bytes) > 15 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="الملف فارغ أو يتجاوز الحد المسموح (15 ميغابايت)")
+
+    q_count = max(4, min(12, int(question_count or 8)))
+    r_count = max(2, min(6, int(reserve_count or 4)))
+    total_count = q_count + r_count
+
+    fname = (file.filename or "").lower()
+    ctype = (file.content_type or "").lower()
+    is_image = ctype.startswith("image/") or fname.endswith((".jpg", ".jpeg", ".png", ".webp"))
+    topic_hint = f" (موضوع إضافي: {topic.strip()})" if topic and topic.strip() else ""
+
+    prompt = f"""أنت أستاذ جزائري خبير. اقرأ وحلّل بدقة صفحة الكراس أو الدرس المرفق لتلاميذ {grade_year} في مادة {subject}{topic_hint}، ثم استخرج منه مباشرة مسابقة صفّية تفاعلية (اختيار من متعدد QCM) مكوّنة من {total_count} سؤالاً متنوعاً ومباشراً من محتوى الدرس الفعلي المرفق.
+الشروط:
+- جميع الأسئلة يجب أن تستند إلى المعلومات والمفاهيم الموجودة فعلياً في الدرس/الصفحة المرفقة.
+- كل سؤال له 4 خيارات قصيرة وواضحة ومحددة دون تكرار.
+- حدّد رقم الإجابة الصحيحة بدقة (`correct_index` من 0 إلى 3) مع تعليل مختصر (`explanation`).
+- أرجع JSON صالحاً فقط:
+{{
+  "title": "مسابقة من الدرس: ...",
+  "extracted_summary": "ملخص سريع من سطرين لمحتوى الصفحة/الدرس الذي تم تحليله",
+  "questions": [
+    {{
+      "question": "نص السؤال الواضح؟",
+      "options": ["الخيار أ", "الخيار ب", "الخيار ج", "الخيار د"],
+      "correct_index": 0,
+      "explanation": "التعليل المختصر من الدرس."
+    }}
+  ]
+}}"""
+
+    try:
+        if is_image:
+            if not has_any_ai_key(x_gemini_key, vision_required=True):
+                raise HTTPException(status_code=503, detail="خدمة تحليل صور الدروس غير مفعلة حالياً.")
+            mime = ctype if ctype.startswith("image/") else ("image/png" if fname.endswith(".png") else "image/jpeg")
+            parts = [
+                {"text": prompt},
+                {"inline_data": {"mime_type": mime, "data": base64.b64encode(raw_bytes).decode("ascii")}},
+            ]
+            parsed, provider = await generate_vision_json(parts, temperature=0.35, gemini_override=x_gemini_key, timeout=35.0)
+        else:
+            if fname.endswith(".pdf") or "pdf" in ctype:
+                extracted = _extract_pdf_text(raw_bytes)
+            elif fname.endswith(".docx") or "wordprocessingml" in ctype:
+                extracted = _extract_docx_text(raw_bytes)
+            else:
+                extracted = raw_bytes.decode("utf-8", errors="ignore")
+            extracted = (extracted or "").strip()[:14000]
+            if len(extracted) < 20:
+                raise HTTPException(status_code=400, detail="تعذر قراءة نص كافٍ من الملف. جرّب رفع صورة واضحة لصفحة الكراس أو ملف PDF/Word نصي.")
+            parsed, provider = await generate_text_json(
+                f"{prompt}\n\nمحتوى الدرس المرفق:\n{extracted}",
+                temperature=0.35,
+                gemini_override=x_gemini_key,
+                timeout=35.0,
+            )
+
+        cleaned = _clean_quiz_questions(parsed.get("questions") or [])
+        if not cleaned:
+            raise ValueError("لم يتم توليد أسئلة صالحة من الدرس المرفق")
+        main_qs = cleaned[:q_count]
+        reserve_qs = cleaned[q_count:]
+        return {
+            "title": str(parsed.get("title") or f"مسابقة {subject}: {topic or 'من الدرس المرفق'}"),
+            "extracted_summary": str(parsed.get("extracted_summary") or "").strip(),
+            "provider": provider,
+            "questions": main_qs,
+            "reserve_questions": reserve_qs,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"تعذر تحليل الدرس وتوليد المسابقة: {exc}")
 
 
 # ---------- Teacher Pedagogical AI Assistant (المساعد الذكي للأستاذ: فهم الدروس، أسئلة التلاميذ، وإزالة اللبس) ----------
