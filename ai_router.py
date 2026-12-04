@@ -50,10 +50,18 @@ def _get_gemini_keys(override: Optional[str] = None) -> List[str]:
     return keys
 
 
+def _get_github_models_token() -> str:
+    return (
+        os.getenv("GITHUB_MODELS_TOKEN", "").strip()
+        or os.getenv("GITHUB_TOKEN", "").strip()
+    )
+
+
 def get_configured_providers(gemini_override: Optional[str] = None) -> Dict[str, Any]:
     gkeys = _get_gemini_keys(gemini_override)
     providers = {
         "gemini": len(gkeys),
+        "github_models": bool(_get_github_models_token()),
         "cerebras": bool(os.getenv("CEREBRAS_API_KEY", "").strip()),
         "groq": bool(os.getenv("GROQ_API_KEY", "").strip()),
         "nvidia": bool(os.getenv("NVIDIA_API_KEY", "").strip()),
@@ -70,6 +78,8 @@ def get_configured_providers(gemini_override: Optional[str] = None) -> Dict[str,
 
 def has_any_ai_key(gemini_override: Optional[str] = None, vision_required: bool = False) -> bool:
     if _get_gemini_keys(gemini_override):
+        return True
+    if _get_github_models_token():
         return True
     if os.getenv("GROQ_API_KEY", "").strip():
         return True
@@ -499,7 +509,28 @@ async def generate_text_json(
             elif err:
                 errors.append(err)
 
-        # 10. Cohere (Command A Arabic)
+        # 10. GitHub Models (FREE GPT-4o-mini / GPT-4o / DeepSeek-V3)
+        ght = _get_github_models_token()
+        if ght:
+            txt, used, err = await _call_openai_compat(
+                client,
+                "github_models",
+                "https://models.inference.ai.azure.com/chat/completions",
+                ght,
+                ["gpt-4o-mini", "gpt-4o", "DeepSeek-V3"],
+                messages,
+                temperature,
+                use_json_format=True,
+            )
+            if txt:
+                try:
+                    return extract_json_object(txt), used
+                except Exception as e:
+                    errors.append(f"github_models json: {e}")
+            elif err:
+                errors.append(err)
+
+        # 11. Cohere (Command A Arabic)
         coh = os.getenv("COHERE_API_KEY", "").strip()
         if coh:
             txt, used, err = await _call_cohere_text(client, coh, prompt, temperature)
@@ -537,9 +568,10 @@ async def generate_vision_json(
         gkeys = _get_gemini_keys(gemini_override)
         if gkeys:
             gemini_vision_models = [
-                "gemini-flash-lite-latest",
-                "gemini-flash-latest",
                 "gemini-2.5-flash",
+                "gemini-2.5-flash-lite",
+                "gemini-flash-latest",
+                "gemini-flash-lite-latest",
                 "gemini-2.0-flash",
             ]
             txt, used, err = await _call_gemini(
@@ -553,7 +585,28 @@ async def generate_vision_json(
             elif err:
                 errors.append(err)
 
-        # 2. Groq Vision (Ultra-fast Llama 4 Scout Vision)
+        # 2. GitHub Models Vision (FREE GPT-4o-mini / GPT-4o — top Arabic handwriting accuracy)
+        ght = _get_github_models_token()
+        if ght:
+            txt, used, err = await _call_openai_compat(
+                client,
+                "github_models",
+                "https://models.inference.ai.azure.com/chat/completions",
+                ght,
+                ["gpt-4o-mini", "gpt-4o"],
+                openai_messages,
+                temperature,
+                use_json_format=True,
+            )
+            if txt:
+                try:
+                    return extract_json_object(txt), used
+                except Exception as e:
+                    errors.append(f"github_models vision json: {e}")
+            elif err:
+                errors.append(err)
+
+        # 3. Groq Vision (Ultra-fast Llama 4 Maverick + Scout Vision)
         gk = os.getenv("GROQ_API_KEY", "").strip()
         if gk:
             txt, used, err = await _call_openai_compat(
@@ -561,7 +614,10 @@ async def generate_vision_json(
                 "groq",
                 "https://api.groq.com/openai/v1/chat/completions",
                 gk,
-                ["meta-llama/llama-4-scout-17b-16e-instruct"],
+                [
+                    "meta-llama/llama-4-maverick-17b-128e-instruct",
+                    "meta-llama/llama-4-scout-17b-16e-instruct",
+                ],
                 openai_messages,
                 temperature,
                 use_json_format=True,
