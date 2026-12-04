@@ -480,7 +480,7 @@ async def generate_text_json(
             elif err:
                 errors.append(err)
 
-        # 9. OpenRouter (:free models)
+        # 9. OpenRouter (:free 1000/day first, then ultra-cheap paid safety net)
         ok = os.getenv("OPENROUTER_API_KEY", "").strip()
         if ok:
             txt, used, err = await _call_openai_compat(
@@ -492,11 +492,14 @@ async def generate_text_json(
                     "qwen/qwen3-32b:free",
                     "meta-llama/llama-3.3-70b-instruct:free",
                     "google/gemma-3-27b-it:free",
+                    "google/gemini-2.5-flash-lite",
+                    "deepseek/deepseek-chat",
+                    "openai/gpt-4o-mini",
                 ],
                 messages,
                 temperature,
                 extra_headers={
-                    "HTTP-Referer": "https://alfateh.iiwjhsai.org",
+                    "HTTP-Referer": "https://fathamohamed.com",
                     "X-Title": "Al-Fateh Platform",
                 },
                 use_json_format=False,
@@ -714,7 +717,7 @@ async def generate_vision_json(
             elif err:
                 errors.append(err)
 
-        # 5. OpenRouter Vision (:free Qwen VL / Llama Vision)
+        # 7. OpenRouter Vision (:free 1000/day first, then ultra-cheap paid Gemini/GPT-4o-mini/Qwen-VL)
         ok = os.getenv("OPENROUTER_API_KEY", "").strip()
         if ok:
             txt, used, err = await _call_openai_compat(
@@ -724,12 +727,16 @@ async def generate_vision_json(
                 ok,
                 [
                     "qwen/qwen2.5-vl-72b-instruct:free",
-                    "meta-llama/llama-3.2-11b-vision-instruct:free",
+                    "google/gemma-3-27b-it:free",
+                    "google/gemini-2.5-flash-lite",
+                    "google/gemini-2.5-flash",
+                    "openai/gpt-4o-mini",
+                    "qwen/qwen-2.5-vl-72b-instruct",
                 ],
                 openai_messages,
                 temperature,
                 extra_headers={
-                    "HTTP-Referer": "https://alfateh.iiwjhsai.org",
+                    "HTTP-Referer": "https://fathamohamed.com",
                     "X-Title": "Al-Fateh Platform",
                 },
                 use_json_format=False,
