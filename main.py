@@ -1465,17 +1465,43 @@ def admin_update_user(
 
         is_active = (1 if req.is_active else 0) if req.is_active is not None else target["is_active"]
         role = req.role if req.role in ("teacher", "admin") else target["role"]
-        plan = req.plan if req.plan in ("free", "pro", "school") else target["plan"]
-        scan_quota = req.scan_quota if req.scan_quota is not None else target["scan_quota"]
-        scans_used = 0 if req.reset_scans else target["scans_used"]
+        allowed_plans = ("free", "monthly", "term", "annual", "school", "lifetime", "pro")
+        plan = req.plan if req.plan in allowed_plans else target["plan"]
+        plan_changed = req.plan is not None and req.plan in allowed_plans and req.plan != target["plan"]
+        if req.scan_quota is not None:
+            scan_quota = req.scan_quota
+        elif plan_changed:
+            if plan in BILLING_PLANS:
+                scan_quota = int(BILLING_PLANS[plan]["quota"])
+            elif plan == "free":
+                scan_quota = 20
+            elif plan == "lifetime":
+                scan_quota = 500000
+            else:
+                scan_quota = 5000
+        else:
+            scan_quota = target["scan_quota"]
+        scans_used = 0 if (req.reset_scans or plan_changed) else target["scans_used"]
+
+        plan_expires_at = target["plan_expires_at"] if "plan_expires_at" in target.keys() else ""
+        if plan_changed:
+            if plan == "free":
+                plan_expires_at = ""
+            elif plan == "lifetime":
+                plan_expires_at = "unlimited"
+            elif plan in BILLING_PLANS:
+                days = int(BILLING_PLANS[plan].get("duration_days", 365))
+                plan_expires_at = (datetime.now() + timedelta(days=days)).strftime("%Y-%m-%d")
+            else:
+                plan_expires_at = (datetime.now() + timedelta(days=365)).strftime("%Y-%m-%d")
 
         conn.execute(
             """
             UPDATE users
-            SET is_active = ?, role = ?, plan = ?, scan_quota = ?, scans_used = ?
+            SET is_active = ?, role = ?, plan = ?, scan_quota = ?, scans_used = ?, plan_expires_at = ?
             WHERE id = ?
             """,
-            (is_active, role, plan, scan_quota, scans_used, target_id),
+            (is_active, role, plan, scan_quota, scans_used, plan_expires_at, target_id),
         )
         updated = dict(
             conn.execute(
@@ -3532,10 +3558,25 @@ BILLING_PLANS: Dict[str, Dict[str, Any]] = {
         "quota": 50000,
         "badge": "الأكثر اختياراً • وفّر 75% ⭐",
         "features": [
-            "وصول كامل وغير محدود طوال السنة الدراسية (أقل من 250 دج/شهر)",
-            "متابعة وتقارير مقارنة الفصول الثلاثة والمعدل السنوي (م.س)",
-            "جميع التحديثات المستقبلية والميزات الجديدة مجاناً طوال السنة",
-            "أولوية الدعم الفني المباشر والمزامنة المشفّرة بين أجهزتك",
+            "جميع خدمات المنصة مفتوحة 100% طوال السنة الدراسية",
+            "ماسح كشوف النقاط بالكاميرا + الإملاء الصوتي وحقن إكسل الرقمنة",
+            "المصحح الآلي للأوراق + مولّد المواضيع والمذكرات البيداغوجية",
+            "تقارير مجالس الأقسام، شهادات التقدير، حضور QR، والكراس اليومي",
+        ],
+    },
+    "school": {
+        "key": "school",
+        "name": "اشتراك المؤسسات",
+        "price_dzd": 5000,
+        "duration_label": "لمدة سنة دراسية كاملة (للمؤسسة والطاقم)",
+        "duration_days": 365,
+        "quota": 200000,
+        "badge": "مخصص للمؤسسات التربوية 🏫",
+        "features": [
+            "جميع خدمات المنصة مفتوحة 100% للمؤسسة والطاقم التربوي",
+            "ماسح كشوف النقاط بالكاميرا + المصحح الآلي ومولّد المواضيع والمذكرات",
+            "تقارير مجالس الأقسام والإحصائيات الشاملة وشهادات التفوق",
+            "أولوية الدعم الفني المباشر وتفعيل سريع عبر الوصل",
         ],
     },
 }
@@ -3576,9 +3617,15 @@ def _default_billing_plans_list() -> List[Dict[str, Any]]:
             "featured": True,
             "enabled": True,
         },
+        "school": {
+            "unit": "دج / سنة",
+            "sub_note": "للمؤسسات التربوية والمدارس — جميع الخدمات مفتوحة",
+            "featured": False,
+            "enabled": True,
+        },
     }
     out: List[Dict[str, Any]] = []
-    for k in ("monthly", "term", "annual"):
+    for k in ("monthly", "term", "annual", "school"):
         base = dict(BILLING_PLANS[k])
         base.update(meta_extra[k])
         out.append(base)
