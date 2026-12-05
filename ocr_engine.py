@@ -1,4 +1,5 @@
 import base64
+import difflib
 import io
 import json
 import random
@@ -19,22 +20,22 @@ COLUMN_LABELS_AR: Dict[str, str] = {
 
 def preprocess_image(image_bytes: bytes, high_detail: bool = True) -> bytes:
     """
-    Enhances contrast, auto-orients EXIF rotation, sharpens faint/messy handwriting,
-    and preserves high resolution (2400px) so decimal points (.25, .5, .75) and
-    vertical table grid lines remain razor-sharp for Vision OCR.
+    Enhances contrast gently, auto-orients EXIF rotation, sharpens faint/messy handwriting,
+    and preserves ultra-high resolution (2800px) so thin decimal dots/commas (.25, .5, .75)
+    and vertical table grid lines remain razor-sharp for Vision OCR without bleaching dots.
     """
     img = Image.open(io.BytesIO(image_bytes))
     img = ImageOps.exif_transpose(img)
     if img.mode != "RGB":
         img = img.convert("RGB")
-    max_dim = 2400 if high_detail else 1900
+    max_dim = 2800 if high_detail else 2000
     if max(img.size) > max_dim:
         img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-    img = ImageOps.autocontrast(img, cutoff=1)
-    img = ImageEnhance.Contrast(img).enhance(1.32 if high_detail else 1.2)
-    img = ImageEnhance.Sharpness(img).enhance(1.55 if high_detail else 1.2)
+    img = ImageOps.autocontrast(img, cutoff=0.5)
+    img = ImageEnhance.Contrast(img).enhance(1.22 if high_detail else 1.15)
+    img = ImageEnhance.Sharpness(img).enhance(1.65 if high_detail else 1.25)
     out = io.BytesIO()
-    img.save(out, format="JPEG", quality=94 if high_detail else 88)
+    img.save(out, format="JPEG", quality=95 if high_detail else 90)
     return out.getvalue()
 
 
@@ -42,56 +43,131 @@ def _normalize_ar_name(s: str) -> str:
     if not s:
         return ""
     s = re.sub(r"[\u064B-\u0652\u0640]", "", str(s))
-    s = s.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ة", "ه").replace("ى", "ي")
+    s = (
+        s.replace("أ", "ا")
+        .replace("إ", "ا")
+        .replace("آ", "ا")
+        .replace("ة", "ه")
+        .replace("ى", "ي")
+        .replace("عبد الرحمان", "عبد الرحمن")
+    )
+    s = re.sub(r"[^\w\s\u0600-\u06FF]", " ", s)
     return " ".join(s.strip().split())
+
+
+def _snap_algerian_quarter(num: float, max_grade: float) -> float:
+    """
+    Algerian school grades overwhelmingly use quarter steps (.0, .25, .5, .75).
+    Gently snaps tiny OCR noise near quarter steps (e.g. 14.24 -> 14.25, 14.48 -> 14.5,
+    14.76 -> 14.75) while preserving intentional non-quarter decimals if far from quarters.
+    """
+    whole = int(num)
+    frac = round(num - whole, 4)
+    if 0.0 < frac <= 0.04:
+        res = float(whole)
+    elif 0.21 <= frac <= 0.29:
+        res = whole + 0.25
+    elif 0.46 <= frac <= 0.54:
+        res = whole + 0.5
+    elif 0.71 <= frac <= 0.79:
+        res = whole + 0.75
+    elif frac >= 0.96:
+        res = float(whole + 1)
+    else:
+        res = round(num, 2)
+    return min(res, max_grade)
 
 
 def _safe_parse_scanned_grade(raw_val: Any, max_grade: float) -> Tuple[str, bool, str]:
     """
-    Parses a scanned grade safely WITHOUT silently clamping out-of-range OCR mistakes
-    like '145' (missing dot for 14.5) to '20'.
+    Smart parser for Algerian handwritten/printed grades:
+    - Recovers Arabic/Western digits, commas, apostrophes, spaces, dashes (14 5 -> 14.5, 14'25 -> 14.25)
+    - Recovers Arabic spoken fractions (ونصف -> .5, وربع -> .25) and symbols (½, ¼, ¾)
+    - Recovers missing decimal points prioritizing .25 / .5 / .75 (1425 -> 14.25, 145 -> 14.5, 975 -> 9.75)
+    - Snaps subtle OCR noise to .25 / .5 / .75 without silently clamping wildly invalid values.
     Returns (normalized_grade_str, is_suspect, warning_note).
     """
     if raw_val is None:
         return "", False, ""
     raw = str(raw_val).strip()
-    if not raw or raw in ("-", "--", "—", "/", "null", "None"):
+    if not raw or raw in ("-", "--", "—", "/", "null", "None", "N/A"):
         return "", False, ""
 
-    # Normalize Arabic-Indic digits, Arabic decimal separator, fractions
-    trans = str.maketrans("٠١٢٣٤٥٦٧٨٩،٫", "0123456789..")
-    cleaned = raw.translate(trans).replace(",", ".").replace("½", ".5").replace("¼", ".25").replace("¾", ".75").strip()
+    # Normalize Arabic-Indic & Persian digits, Arabic decimal separators, fractions
+    trans = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹،٫", "01234567890123456789..")
+    cleaned = raw.translate(trans).replace(",", ".").strip()
 
-    if cleaned in ("غ", "غائب", "غائبة", "abs", "ABS", "غ.", "A"):
+    low = cleaned.lower()
+    if low in ("غ", "غائب", "غائبة", "abs", "غ.", "a", "ab", "absent"):
         return "غ", False, ""
-    if cleaned in ("معفى", "معفي", "معفاة", "م"):
+    if low in ("معفى", "معفي", "معفاة", "م", "disp", "dispense"):
         return "معفى", False, ""
 
-    # Strip trailing "/20" or "/10" if AI included denominator
+    # Spoken / symbolic fractions (e.g. "14 ونصف", "14½", "12 وربع")
+    cleaned = (
+        cleaned.replace("وثلاثة أرباع", ".75")
+        .replace("وثلاثة ارباع", ".75")
+        .replace("ونصف", ".5")
+        .replace("و نصف", ".5")
+        .replace("وربع", ".25")
+        .replace("و ربع", ".25")
+        .replace("½", ".5")
+        .replace("¼", ".25")
+        .replace("¾", ".75")
+    )
+
+    # Strip trailing "/20", "/10", "ن", "pts", parentheses/brackets
     cleaned = re.sub(r"\s*/\s*(20|10)\s*$", "", cleaned)
+    cleaned = re.sub(r"[()\[\]ن]", "", cleaned).strip()
+
+    # Recover OCR-misread decimal separators between integer & quarter decimal:
+    # e.g. "14 5", "14 25", "14 75", "14-5", "14'5", "14;5", "14:5", "14_5"
+    m_sep = re.match(r"^(\d{1,2})\s*[\s'\-;:_]\s*(25|50|75|5)\s*$", cleaned)
+    if m_sep:
+        dec_part = "5" if m_sep.group(2) in ("5", "50") else m_sep.group(2)
+        cleaned = f"{m_sep.group(1)}.{dec_part}"
+    else:
+        # Collapse spaces around a real dot: "14 . 5" -> "14.5"
+        cleaned = re.sub(r"\s*\.\s*", ".", cleaned)
+        # If multiple dots appear (e.g. "14..5"), keep single dot
+        cleaned = re.sub(r"\.{2,}", ".", cleaned)
 
     try:
         num = float(cleaned)
     except ValueError:
-        _, norm = parse_grade_value(raw, max_grade)
-        return norm, bool(norm), f"تحقق من القراءة: {raw}" if norm else ""
+        # Try extracting first valid numeric token from noisy string like "14.5 ن"
+        m_tok = re.search(r"(\d{1,4}(?:\.\d{1,2})?)", cleaned)
+        if m_tok:
+            try:
+                num = float(m_tok.group(1))
+            except ValueError:
+                _, norm = parse_grade_value(raw, max_grade)
+                return norm, bool(norm), f"تحقق من القراءة: {raw}" if norm else ""
+        else:
+            _, norm = parse_grade_value(raw, max_grade)
+            return norm, bool(norm), f"تحقق من القراءة: {raw}" if norm else ""
 
     if num < 0:
         return "", True, f"قراءة سالبة غير صالحة ({raw})"
 
     if num > max_grade:
-        # Smart missing-decimal recovery (e.g. 145 -> 14.5 on /20, or 75 -> 7.5 on /10)
+        # Smart missing-decimal recovery prioritizing quarter steps (.25, .5, .75):
+        # e.g. 1425 -> 14.25, 1475 -> 14.75, 1450 -> 14.5, 975 -> 9.75, 145 -> 14.5
+        cands: List[float] = []
+        if num / 100.0 <= max_grade and int(num) % 25 == 0:
+            cands.append(round(num / 100.0, 2))
         if num / 10.0 <= max_grade:
-            recovered = round(num / 10.0, 2)
-            fmt = f"{recovered:.2f}".rstrip("0").rstrip(".")
-            return fmt, True, f"تحقق: قُرئت ({raw}) وتم تصحيحها إلى {fmt}"
+            cands.append(round(num / 10.0, 2))
         if num / 100.0 <= max_grade:
-            recovered = round(num / 100.0, 2)
+            cands.append(round(num / 100.0, 2))
+        if cands:
+            recovered = _snap_algerian_quarter(cands[0], max_grade)
             fmt = f"{recovered:.2f}".rstrip("0").rstrip(".")
             return fmt, True, f"تحقق: قُرئت ({raw}) وتم تصحيحها إلى {fmt}"
         return "", True, f"قراءة خارج السلم ({raw} > {int(max_grade)}) — يرجى الإدخال يدوياً"
 
-    formatted = f"{num:.2f}".rstrip("0").rstrip(".")
+    snapped = _snap_algerian_quarter(num, max_grade)
+    formatted = f"{snapped:.2f}".rstrip("0").rstrip(".")
     return formatted, False, ""
 
 
@@ -151,16 +227,17 @@ async def _call_gemini_vision(
         )
         prompt = f"""أنت خبير فائق الدقة في قراءة كشوف النقاط المدرسية الجزائرية (كشوف الرقمنة أو الكشوف الورقية المكتوبة بخط اليد).
 
-قواعد صارمة لضمان وضع كل علامة في مكانها الصحيح 100%:
-1. اقرأ الجدول من اليمين إلى اليسار (RTL): يبدأ عادةً بالرقم ثم اللقب والاسم ثم أعمدة النقاط بالترتيب.
-2. قبل قراءة أي سطر، حدّد عناوين الأعمدة الموجودة في رأس الجدول بدقة واكتبها في "detected_columns"، وطابق كل عمود بحقله الصحيح:
+قواعد صارمة جداً لعدم ضياع أي رقم وضبط الفاصلة العشرية 100%:
+1. اقرأ **كل سطر ظاهر في الصورة من الأعلى إلى الأسفل دون تخطي أي تلميذ أو أي رقم مكتوب**! إذا كان الرقم مكتوباً بوضوح أو بخط خفيف انقله ولا تتركه فارغاً أبداً.
+2. اقرأ الجدول من اليمين إلى اليسار (RTL): يبدأ عادةً بالرقم التسلسلي (order) ثم اللقب والاسم ثم أعمدة النقاط بالترتيب.
+3. حدّد عناوين الأعمدة في رأس الجدول واكتبها في "detected_columns"، وطابق كل عمود بحقله الصحيح:
    {cols_desc}
-   تنبيه مهم: لا تضع علامة الفرض في خانة التقويم ولا علامة الاختبار في خانة الفرض! إذا كان عمود معين فارغاً أو غير موجود في الورقة اتركه "".
-3. طابق كل سطر في الصورة بالتلميذ الموافق له عبر **الاسم واللقب** وأيضاً **الرقم التسلسلي (order)**. لا تُزح الصفوف أبداً عند وجود سطر فارغ أو تلميذ غائب!
-4. إذا كان التلميذ غير ظاهر في هذه الصفحة (مثلاً هذه الصفحة تحتوي التلاميذ من 1 إلى 20 فقط) اترك جميع خاناته "".
-5. السلم الأقصى للعلامة هو {max_grade}. انتبه بدقة للفاصلة العشرية (.25 / .5 / .75) مثل 14.5 و 08.75 و 12.25، ولا تقرأ 14.5 كـ 145.
-6. إذا كان التلميذ غائباً (غ / غائب / abs) اكتب "غ". إذا كان معفى اكتب "معفى".
-7. أعطِ درجة ثقة (confidence) بين 0.0 و 1.0 (اجعلها أقل من 0.85 إذا كان خط اليد مشطوباً أو غير واضح، مع توضيح السبب في note).
+   (في الابتدائي إن وُجدت 4 معايير مثل التعبير الشفهي، القراءة والمحفوظات، الإنتاج الكتابي، والاختبار، ضعها بالترتيب في eval_grade, test1_grade, test2_grade, exam_grade).
+4. طابق كل سطر بالتلميذ الموافق له عبر **الاسم واللقب** وأيضاً **الرقم التسلسلي (order)** واكتب "order" و"student_id" بدقة. لا تُزح الصفوف أبداً عند وجود سطر فارغ أو غائب!
+5. إذا كان التلميذ غير ظاهر في هذه الصفحة اترك جميع خاناته "".
+6. **انتباه فائق للفاصلة العشرية**: السلم الأقصى هو {max_grade}. في الجزائر تكون الأرقام بعد الفاصلة عادةً **0.5 أو 0.25 أو 0.75** (وقد يكتبها الأستاذ: 14,5 أو 14.5 أو 14,50 أو 14,25 أو 14,75 أو 09,75 أو 12½ أو 12¼). افحص يمين/يسار كل رقم صحيح بدقة بالغة حتى لا تُسقط الفاصلة أو ما بعدها، ولا تقرأ 14.5 كـ 145!
+7. للغائب (غ / غائب / abs) اكتب "غ"، وللمعفى اكتب "معفى".
+8. اجعل confidence أقل من 0.85 فقط إذا كان الرقم مشطوباً أو غامضاً فعلاً، مع ذكر السبب في note.
 
 قائمة تلاميذ الفوج:
 {json.dumps(student_roster, ensure_ascii=False)}
@@ -170,12 +247,13 @@ async def _call_gemini_vision(
   "detected_columns": ["اللقب والاسم", "التقويم المستمر", "الفرض", "الاختبار"],
   "results": [
     {{
+      "order": 1,
       "student_id": 1,
       "matched_name": "اللقب والاسم كما ظهر في الورقة",
       "eval_grade": "15",
-      "test1_grade": "13.5",
+      "test1_grade": "13.25",
       "test2_grade": "",
-      "exam_grade": "14.5",
+      "exam_grade": "14.75",
       "confidence": 0.96,
       "note": ""
     }}
@@ -185,15 +263,16 @@ async def _call_gemini_vision(
         col_ar = COLUMN_LABELS_AR.get(target_column, target_column)
         prompt = f"""أنت خبير فائق الدقة في قراءة كشوف النقاط المدرسية الجزائرية (كشوف الرقمنة أو الكشوف الورقية المكتوبة بخط اليد).
 
-المطلوب بدقة: استخراج علامات عمود واحد فقط وهو: **{col_ar}** (وتجاهل باقي الأعمدة تماماً إذا كانت الورقة تحتوي عدة أعمدة!).
+المطلوب بدقة: استخراج علامات عمود واحد فقط وهو: **{col_ar}** (وإذا كانت الورقة تحتوي عمود نقاط واحد فقط بجوار الأسماء فاستخرج ذلك العمود بالكامل).
 
-قواعد صارمة لضمان وضع كل علامة في مكانها الصحيح 100%:
-1. اقرأ رأس الجدول من اليمين إلى اليسار (RTL)، حدّد العمود الموافق لـ **{col_ar}** فقط، واذكر العناوين المكتشفة في "detected_columns".
-2. طابق كل سطر بالتلميذ الموافق له عبر **الاسم واللقب** وأيضاً **الرقم التسلسلي (order)**. لا تُزح الصفوف أبداً عند وجود سطر فارغ أو تلميذ غائب!
-3. إذا لم يكن التلميذ موجوداً في هذه الصفحة أو كانت خانته فارغة اترك "extracted_grade": "".
-4. السلم الأقصى للعلامة هو {max_grade}. انتبه للفاصلة العشرية (.25 / .5 / .75) مثل 13.5 و 09.25.
-5. للغائب اكتب "غ"، وللمعفى اكتب "معفى".
-6. اجعل confidence أقل من 0.85 إذا كان الرقم غير واضح أو مشطوباً مع ذكر السبب في note.
+قواعد صارمة جداً لعدم ضياع أي رقم وضبط الفاصلة العشرية 100%:
+1. اقرأ **كل سطر ظاهر في الصورة من الأعلى إلى الأسفل دون تخطي أي تلميذ أو أي رقم مكتوب**! لا تترك أي رقم واضح فارغاً أبداً.
+2. اقرأ رأس الجدول من اليمين إلى اليسار (RTL)، حدّد العمود الموافق لـ **{col_ar}**، واذكر العناوين في "detected_columns".
+3. طابق كل سطر بالتلميذ الموافق له عبر **الاسم واللقب** وأيضاً **الرقم التسلسلي (order)** واكتب "order" و"student_id" بدقة. لا تُزح الصفوف أبداً!
+4. إذا لم يكن التلميذ ظاهراً في هذه الصفحة أو كانت خانته فارغة تماماً اترك "extracted_grade": "".
+5. **انتباه فائق للفاصلة العشرية**: السلم الأقصى هو {max_grade}. في الجزائر تكون الأرقام بعد الفاصلة عادةً **0.5 أو 0.25 أو 0.75** (مثل 13.5، 09.25، 14.75، 11,50). افحص كل رقم بدقة حتى لا تُسقط النقطة/الفاصلة أو ما بعدها!
+6. للغائب اكتب "غ"، وللمعفى اكتب "معفى".
+7. اجعل confidence أقل من 0.85 فقط إذا كان الرقم غير واضح أو مشطوباً مع ذكر السبب في note.
 
 قائمة تلاميذ الفوج:
 {json.dumps(student_roster, ensure_ascii=False)}
@@ -203,9 +282,10 @@ async def _call_gemini_vision(
   "detected_columns": ["اللقب والاسم", "{col_ar}"],
   "results": [
     {{
+      "order": 1,
       "student_id": 1,
       "matched_name": "اللقب والاسم كما ظهر في الورقة",
-      "extracted_grade": "14.5",
+      "extracted_grade": "14.75",
       "confidence": 0.96,
       "note": ""
     }}
@@ -217,38 +297,96 @@ async def _call_gemini_vision(
         {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}},
     ]
     parsed, _provider_used = await generate_vision_json(
-        parts, temperature=0.05, gemini_override=api_key, timeout=60.0
+        parts, temperature=0.0, gemini_override=api_key, timeout=65.0
     )
     raw_results = parsed.get("results", [])
     detected_columns = parsed.get("detected_columns", [])
     if not isinstance(detected_columns, list):
         detected_columns = []
 
-    by_id: Dict[int, Dict[str, Any]] = {}
-    by_name: Dict[str, Dict[str, Any]] = {}
-    for r in raw_results:
-        if not isinstance(r, dict):
-            continue
+    # Build multi-tier lookup tables (student_id, exact name, order, and fuzzy name fallback)
+    valid_rows: List[Dict[str, Any]] = [r for r in raw_results if isinstance(r, dict)]
+    by_id: Dict[int, int] = {}
+    by_name: Dict[str, int] = {}
+    by_order: Dict[int, int] = {}
+    norm_row_names: List[str] = []
+
+    for r_idx, r in enumerate(valid_rows):
         sid = r.get("student_id")
         if sid is not None:
             try:
-                by_id[int(sid)] = r
+                by_id[int(sid)] = r_idx
+            except (TypeError, ValueError):
+                pass
+        ord_val = r.get("order")
+        if ord_val is not None:
+            try:
+                by_order[int(ord_val)] = r_idx
             except (TypeError, ValueError):
                 pass
         mname = _normalize_ar_name(r.get("matched_name", ""))
-        if mname:
-            by_name[mname] = r
+        norm_row_names.append(mname)
+        if mname and mname not in by_name:
+            by_name[mname] = r_idx
+
+    claimed_indices: set = set()
+    matched_row_for_student: Dict[int, Dict[str, Any]] = {}
+
+    # Pass 1: Exact student_id or exact Arabic name match
+    for idx, st in enumerate(students):
+        r_idx: Optional[int] = None
+        if st["id"] in by_id and by_id[st["id"]] not in claimed_indices:
+            r_idx = by_id[st["id"]]
+        else:
+            full_norm = _normalize_ar_name(f"{st['last_name']} {st['first_name']}")
+            rev_norm = _normalize_ar_name(f"{st['first_name']} {st['last_name']}")
+            cand = by_name.get(full_norm)
+            if cand is None:
+                cand = by_name.get(rev_norm)
+            if cand is not None and cand not in claimed_indices:
+                r_idx = cand
+        if r_idx is not None:
+            claimed_indices.add(r_idx)
+            matched_row_for_student[st["id"]] = valid_rows[r_idx]
+
+    # Pass 2: Fuzzy Arabic name match + row order fallback for any unmatched student
+    for idx, st in enumerate(students):
+        if st["id"] in matched_row_for_student:
+            continue
+        full_norm = _normalize_ar_name(f"{st['last_name']} {st['first_name']}")
+        rev_norm = _normalize_ar_name(f"{st['first_name']} {st['last_name']}")
+        st_tokens = set(full_norm.split())
+
+        best_r_idx: Optional[int] = None
+        best_score = 0.0
+        for r_idx, rname in enumerate(norm_row_names):
+            if r_idx in claimed_indices or not rname:
+                continue
+            s1 = difflib.SequenceMatcher(None, full_norm, rname).ratio()
+            s2 = difflib.SequenceMatcher(None, rev_norm, rname).ratio()
+            r_tokens = set(rname.split())
+            overlap = len(st_tokens & r_tokens) / max(1, min(len(st_tokens), len(r_tokens)))
+            score = max(s1, s2, overlap * 0.9)
+            if score > best_score:
+                best_score = score
+                best_r_idx = r_idx
+
+        if best_r_idx is not None and best_score >= 0.72:
+            claimed_indices.add(best_r_idx)
+            matched_row_for_student[st["id"]] = valid_rows[best_r_idx]
+        else:
+            # Tier 4: exact 1-based row order fallback if that OCR row is unclaimed
+            ord_idx = by_order.get(idx + 1)
+            if ord_idx is not None and ord_idx not in claimed_indices:
+                claimed_indices.add(ord_idx)
+                matched_row_for_student[st["id"]] = valid_rows[ord_idx]
 
     final_results = []
     flagged = 0
     matched = 0
 
     for st in students:
-        r = by_id.get(st["id"])
-        if not r:
-            full_norm = _normalize_ar_name(f"{st['last_name']} {st['first_name']}")
-            rev_norm = _normalize_ar_name(f"{st['first_name']} {st['last_name']}")
-            r = by_name.get(full_norm) or by_name.get(rev_norm) or {}
+        r = matched_row_for_student.get(st["id"], {})
 
         try:
             conf = float(r.get("confidence", 0.9))
@@ -261,14 +399,10 @@ async def _call_gemini_vision(
 
         if target_column == "all":
             ev, s_ev, n_ev = _safe_parse_scanned_grade(r.get("eval_grade", ""), max_grade)
-            t1, s_t1, n_t1 = (
-                _safe_parse_scanned_grade(r.get("test1_grade", ""), max_grade)
-                if level != "primary"
-                else ("", False, "")
-            )
+            t1, s_t1, n_t1 = _safe_parse_scanned_grade(r.get("test1_grade", ""), max_grade)
             t2, s_t2, n_t2 = (
                 _safe_parse_scanned_grade(r.get("test2_grade", ""), max_grade)
-                if (level != "primary" and has_test2)
+                if (has_test2 or level == "primary" or bool(str(r.get("test2_grade", "")).strip()))
                 else ("", False, "")
             )
             ex, s_ex, n_ex = _safe_parse_scanned_grade(r.get("exam_grade", ""), max_grade)
