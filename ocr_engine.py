@@ -233,7 +233,7 @@ async def _call_gemini_vision(
 3. حدّد عناوين الأعمدة في رأس الجدول واكتبها في "detected_columns"، وطابق كل عمود بحقله الصحيح:
    {cols_desc}
    (في الابتدائي إن وُجدت 4 معايير مثل التعبير الشفهي، القراءة والمحفوظات، الإنتاج الكتابي، والاختبار، ضعها بالترتيب في eval_grade, test1_grade, test2_grade, exam_grade).
-4. طابق كل سطر بالتلميذ الموافق له عبر **الاسم واللقب** وأيضاً **الرقم التسلسلي (order)** واكتب "order" و"student_id" بدقة. لا تُزح الصفوف أبداً عند وجود سطر فارغ أو غائب!
+4. **تنبيه حاسم بخصوص الترتيب**: ترتيب أسماء التلاميذ في دفتر التنقيط الورقي قد يختلف عن ترتيبهم في ملف الرقمنة! ابحث دائماً عن **الاسم واللقب الدقيق** لكل تلميذ داخل القائمة واربط علامته بـ `student_id` الصحيح الخاص باسمه، ولا تعتمد على رقم السطر أبداً إذا اختلف الاسم! لا تُزح الصفوف أبداً عند وجود سطر فارغ أو غائب!
 5. إذا كان التلميذ غير ظاهر في هذه الصفحة اترك جميع خاناته "".
 6. **انتباه فائق للفاصلة العشرية**: السلم الأقصى هو {max_grade}. في الجزائر تكون الأرقام بعد الفاصلة عادةً **0.5 أو 0.25 أو 0.75** (وقد يكتبها الأستاذ: 14,5 أو 14.5 أو 14,50 أو 14,25 أو 14,75 أو 09,75 أو 12½ أو 12¼). افحص يمين/يسار كل رقم صحيح بدقة بالغة حتى لا تُسقط الفاصلة أو ما بعدها، ولا تقرأ 14.5 كـ 145!
 7. للغائب (غ / غائب / abs) اكتب "غ"، وللمعفى اكتب "معفى".
@@ -268,7 +268,7 @@ async def _call_gemini_vision(
 قواعد صارمة جداً لعدم ضياع أي رقم وضبط الفاصلة العشرية 100%:
 1. اقرأ **كل سطر ظاهر في الصورة من الأعلى إلى الأسفل دون تخطي أي تلميذ أو أي رقم مكتوب**! لا تترك أي رقم واضح فارغاً أبداً.
 2. اقرأ رأس الجدول من اليمين إلى اليسار (RTL)، حدّد العمود الموافق لـ **{col_ar}**، واذكر العناوين في "detected_columns".
-3. طابق كل سطر بالتلميذ الموافق له عبر **الاسم واللقب** وأيضاً **الرقم التسلسلي (order)** واكتب "order" و"student_id" بدقة. لا تُزح الصفوف أبداً!
+3. **تنبيه حاسم بخصوص الترتيب**: ترتيب أسماء التلاميذ في دفتر التنقيط الورقي قد يختلف عن ترتيبهم في ملف الرقمنة! ابحث دائماً عن **الاسم واللقب الدقيق** لكل تلميذ داخل القائمة واربط علامته بـ `student_id` الصحيح الخاص باسمه، ولا تعتمد على رقم السطر أبداً إذا اختلف الاسم!
 4. إذا لم يكن التلميذ ظاهراً في هذه الصفحة أو كانت خانته فارغة تماماً اترك "extracted_grade": "".
 5. **انتباه فائق للفاصلة العشرية**: السلم الأقصى هو {max_grade}. في الجزائر تكون الأرقام بعد الفاصلة عادةً **0.5 أو 0.25 أو 0.75** (مثل 13.5، 09.25، 14.75، 11,50). افحص كل رقم بدقة حتى لا تُسقط النقطة/الفاصلة أو ما بعدها!
 6. للغائب اكتب "غ"، وللمعفى اكتب "معفى".
@@ -332,24 +332,55 @@ async def _call_gemini_vision(
     claimed_indices: set = set()
     matched_row_for_student: Dict[int, Dict[str, Any]] = {}
 
-    # Pass 1: Exact student_id or exact Arabic name match
+    # Pass 1: Strict Arabic Name match FIRST (immune to order mismatch between notebook & Raqmana!),
+    # then verified student_id match (only when matched_name agrees or is blank)
+    aligned_order_hits = 0
+    name_matched_total = 0
+
     for idx, st in enumerate(students):
+        full_norm = _normalize_ar_name(f"{st['last_name']} {st['first_name']}")
+        rev_norm = _normalize_ar_name(f"{st['first_name']} {st['last_name']}")
         r_idx: Optional[int] = None
-        if st["id"] in by_id and by_id[st["id"]] not in claimed_indices:
-            r_idx = by_id[st["id"]]
-        else:
-            full_norm = _normalize_ar_name(f"{st['last_name']} {st['first_name']}")
-            rev_norm = _normalize_ar_name(f"{st['first_name']} {st['last_name']}")
-            cand = by_name.get(full_norm)
-            if cand is None:
-                cand = by_name.get(rev_norm)
-            if cand is not None and cand not in claimed_indices:
-                r_idx = cand
+
+        cand = by_name.get(full_norm)
+        if cand is None:
+            cand = by_name.get(rev_norm)
+        if cand is not None and cand not in claimed_indices:
+            r_idx = cand
+            name_matched_total += 1
+            try:
+                if int(valid_rows[r_idx].get("order") or -1) == idx + 1:
+                    aligned_order_hits += 1
+            except (TypeError, ValueError):
+                pass
+        elif st["id"] in by_id and by_id[st["id"]] not in claimed_indices:
+            cand_id = by_id[st["id"]]
+            rname = norm_row_names[cand_id]
+            # Verify name similarity before trusting AI's student_id (prevents shifted-order mismatch!)
+            if not rname:
+                r_idx = cand_id
+            else:
+                sim = max(
+                    difflib.SequenceMatcher(None, full_norm, rname).ratio(),
+                    difflib.SequenceMatcher(None, rev_norm, rname).ratio(),
+                )
+                if sim >= 0.62:
+                    r_idx = cand_id
+                    name_matched_total += 1
+                    try:
+                        if int(valid_rows[r_idx].get("order") or -1) == idx + 1:
+                            aligned_order_hits += 1
+                    except (TypeError, ValueError):
+                        pass
+
         if r_idx is not None:
             claimed_indices.add(r_idx)
             matched_row_for_student[st["id"]] = valid_rows[r_idx]
 
-    # Pass 2: Fuzzy Arabic name match + row order fallback for any unmatched student
+    # Pass 2: Fuzzy Arabic name match across ENTIRE sheet (handles any order difference + 1-2 letter typos)
+    sheet_order_aligned = (
+        name_matched_total >= 3 and (aligned_order_hits / max(1, name_matched_total)) >= 0.65
+    )
     for idx, st in enumerate(students):
         if st["id"] in matched_row_for_student:
             continue
@@ -366,18 +397,18 @@ async def _call_gemini_vision(
             s2 = difflib.SequenceMatcher(None, rev_norm, rname).ratio()
             r_tokens = set(rname.split())
             overlap = len(st_tokens & r_tokens) / max(1, min(len(st_tokens), len(r_tokens)))
-            score = max(s1, s2, overlap * 0.9)
+            score = max(s1, s2, overlap * 0.88 if len(st_tokens & r_tokens) >= 2 else 0.0)
             if score > best_score:
                 best_score = score
                 best_r_idx = r_idx
 
-        if best_r_idx is not None and best_score >= 0.72:
+        if best_r_idx is not None and best_score >= 0.68:
             claimed_indices.add(best_r_idx)
             matched_row_for_student[st["id"]] = valid_rows[best_r_idx]
-        else:
-            # Tier 4: exact 1-based row order fallback if that OCR row is unclaimed
+        elif sheet_order_aligned:
+            # Only use row order fallback if the sheet order is proven aligned AND the row has no conflicting name
             ord_idx = by_order.get(idx + 1)
-            if ord_idx is not None and ord_idx not in claimed_indices:
+            if ord_idx is not None and ord_idx not in claimed_indices and not norm_row_names[ord_idx]:
                 claimed_indices.add(ord_idx)
                 matched_row_for_student[st["id"]] = valid_rows[ord_idx]
 
@@ -413,7 +444,9 @@ async def _call_gemini_vision(
             if any_suspect:
                 conf = min(conf, 0.72)
             has_any = any([ev, t1, t2, ex])
-            needs_review = bool(any_suspect or (has_any and conf < 0.85))
+            if not has_any:
+                notes.append("لم تُقرأ النقطة — يرجى إدخالها يدوياً")
+            needs_review = bool(any_suspect or not has_any or conf < 0.85)
             if has_any:
                 matched += 1
             if needs_review:
@@ -437,7 +470,9 @@ async def _call_gemini_vision(
                 notes.append(warn_note)
             if suspect:
                 conf = min(conf, 0.72)
-            needs_review = bool(suspect or (norm_grade and conf < 0.85))
+            if not norm_grade:
+                notes.append("لم تُقرأ النقطة — يرجى إدخالها يدوياً")
+            needs_review = bool(suspect or not norm_grade or conf < 0.85)
             if norm_grade:
                 matched += 1
             if needs_review:
