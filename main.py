@@ -1000,7 +1000,7 @@ _TG_BOT_USERNAME_CACHE: str = ""
 
 
 def _prune_tg_sessions():
-    now = time.time()
+    now = _time.time()
     expired = [k for k, v in _TG_AUTH_SESSIONS.items() if now - float(v.get("created_at", 0)) > 900]
     for k in expired:
         _TG_AUTH_SESSIONS.pop(k, None)
@@ -1053,7 +1053,7 @@ async def telegram_auth_start(request: Request):
     _TG_AUTH_SESSIONS[code] = {
         "status": "pending",
         "otp": otp,
-        "created_at": time.time(),
+        "created_at": _time.time(),
         "telegram_id": None,
         "full_name": "",
         "username": "",
@@ -1093,7 +1093,7 @@ async def telegram_auth_webhook(request: Request):
         if param.startswith("login_"):
             code = param[len("login_"):].strip()
             sess = _TG_AUTH_SESSIONS.get(code)
-            if sess and time.time() - float(sess.get("created_at", 0)) <= 900:
+            if sess and _time.time() - float(sess.get("created_at", 0)) <= 900:
                 sess["status"] = "verified"
                 sess["telegram_id"] = str(tg_id)
                 sess["full_name"] = full_name
@@ -1207,6 +1207,77 @@ async def telegram_setup_webhook():
             json={"url": webhook_url, "allowed_updates": ["message"]},
         )
         return r.json()
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: str
+
+
+@app.post("/api/auth/forgot-password")
+def forgot_password(req: ForgotPasswordRequest, request: Request):
+    """Generates a fresh temporary password and emails it directly to the teacher."""
+    _enforce_rate_limit(request, "forgot_pw", max_hits=6, window_seconds=600)
+    email = (req.email or "").strip().lower()
+    if not email or "@" not in email:
+        raise HTTPException(status_code=400, detail="يرجى إدخال بريد إلكتروني صحيح")
+
+    smtp_user = os.getenv("SMTP_USER", "").strip()
+    smtp_pass = os.getenv("SMTP_PASS", "").strip()
+    if not (smtp_user and smtp_pass):
+        raise HTTPException(status_code=503, detail="خدمة البريد الإلكتروني غير مفعّلة على الخادم حالياً")
+
+    with get_db() as conn:
+        row = conn.execute("SELECT id, full_name, email, is_active FROM users WHERE lower(email) = ?", (email,)).fetchone()
+        if not row:
+            raise HTTPException(
+                status_code=404,
+                detail="هذا البريد الإلكتروني غير مسجل لدينا — يمكنك فتح حساب جديد باللون الأخضر في 15 ثانية.",
+            )
+        if not row["is_active"]:
+            raise HTTPException(status_code=403, detail="تم إيقاف هذا الحساب. يرجى التواصل مع الإدارة.")
+
+        import random
+        temp_pw = f"AF-{random.randint(100000, 999999)}"
+        new_hash = hash_password(temp_pw)
+        conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, row["id"]))
+        full_name = row["full_name"] or "أستاذنا الفاضل"
+
+    import smtplib
+    from email.mime.multipart import MIMEMultipart
+    from email.mime.text import MIMEText
+
+    html_body = f"""
+    <div dir="rtl" style="font-family:Tahoma,Arial,sans-serif;max-width:560px;margin:0 auto;background:#f8fafc;padding:24px;border-radius:16px;border:1px solid #e2e8f0;color:#0f172a;">
+      <div style="background:#0c1c3d;color:#ffffff;padding:18px;border-radius:12px;text-align:center;">
+        <h2 style="margin:0;font-size:20px;">استرجاع كلمة المرور — منصة الفاتح التعليمية</h2>
+      </div>
+      <div style="background:#ffffff;padding:20px;border-radius:12px;margin-top:14px;border:1px solid #e2e8f0;line-height:1.9;">
+        <p>السلام عليكم الأستاذ(ة) <b>{full_name}</b>،</p>
+        <p>بناءً على طلبك لاسترجاع كلمة المرور لحسابك (<b>{email}</b>)، إليك كلمة المرور الجديدة الصالحة للدخول فوراً:</p>
+        <div style="background:#ecfdf5;border:2px solid #059669;padding:14px;border-radius:12px;text-align:center;margin:16px 0;">
+          <div style="font-size:12px;color:#065f46;font-weight:bold;">كلمة المرور الجديدة:</div>
+          <div dir="ltr" style="font-size:26px;font-weight:900;color:#047857;letter-spacing:2px;margin-top:4px;">{temp_pw}</div>
+        </div>
+        <p style="font-size:13px;color:#475569;">يمكنك تسجيل الدخول بها الآن على <a href="https://fathamohamed.com">fathamohamed.com</a> (أو الدخول مباشرة عبر Google / تليجرام).</p>
+      </div>
+    </div>
+    """
+    try:
+        smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
+        smtp_port = int(os.getenv("SMTP_PORT", "587"))
+        msg = MIMEMultipart("alternative")
+        msg["Subject"] = "كلمة المرور الجديدة لحسابك — منصة الفاتح التعليمية"
+        msg["From"] = f"منصة الفاتح التعليمية <{smtp_user}>"
+        msg["To"] = email
+        msg.attach(MIMEText(html_body, "html", "utf-8"))
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+            server.starttls()
+            server.login(smtp_user, smtp_pass)
+            server.sendmail(smtp_user, [email], msg.as_string())
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"تعذر إرسال البريد الإلكتروني حالياً: {type(exc).__name__}")
+
+    return {"ok": True, "message": "تم إرسال كلمة المرور الجديدة إلى بريدك الإلكتروني بنجاح! تفقد صندوق الوارد (أو الرسائل غير المرغوب فيها Spam)."}
 
 
 @app.post("/api/auth/admin-demo")
