@@ -994,6 +994,221 @@ async def google_login(req: GoogleAuthRequest):
         raise HTTPException(status_code=500, detail=f"تعذر إتمام الدخول بحساب Google حالياً: {type(exc).__name__}")
 
 
+# ---------- Telegram Bot 1-Tap & OTP Free Auth ----------
+_TG_AUTH_SESSIONS: Dict[str, Dict[str, Any]] = {}
+_TG_BOT_USERNAME_CACHE: str = ""
+
+
+def _prune_tg_sessions():
+    now = time.time()
+    expired = [k for k, v in _TG_AUTH_SESSIONS.items() if now - float(v.get("created_at", 0)) > 900]
+    for k in expired:
+        _TG_AUTH_SESSIONS.pop(k, None)
+
+
+async def _resolve_tg_bot_username() -> str:
+    global _TG_BOT_USERNAME_CACHE
+    env_name = os.getenv("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@")
+    if env_name:
+        return env_name
+    if _TG_BOT_USERNAME_CACHE:
+        return _TG_BOT_USERNAME_CACHE
+    bot_tok = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not bot_tok:
+        return ""
+    try:
+        import httpx as _httpx
+        async with _httpx.AsyncClient(timeout=8.0) as client:
+            r = await client.get(f"https://api.telegram.org/bot{bot_tok}/getMe")
+            if r.status_code == 200:
+                uname = (r.json().get("result") or {}).get("username") or ""
+                if uname:
+                    _TG_BOT_USERNAME_CACHE = str(uname).strip().lstrip("@")
+                    return _TG_BOT_USERNAME_CACHE
+    except Exception:
+        pass
+    return ""
+
+
+@app.get("/api/auth/telegram/config")
+async def telegram_auth_config():
+    bot_tok = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not bot_tok:
+        return {"enabled": False, "bot_username": ""}
+    uname = await _resolve_tg_bot_username()
+    return {"enabled": bool(uname), "bot_username": uname}
+
+
+@app.post("/api/auth/telegram/start")
+async def telegram_auth_start(request: Request):
+    _enforce_rate_limit(request, "tg_start", max_hits=30, window_seconds=600)
+    bot_tok = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    uname = await _resolve_tg_bot_username()
+    if not bot_tok or not uname:
+        raise HTTPException(status_code=503, detail="تسجيل الدخول عبر تليجرام غير مفعّل بعد على الخادم")
+    _prune_tg_sessions()
+    import random
+    code = f"tg_{uuid.uuid4().hex[:10]}"
+    otp = str(random.randint(100000, 999999))
+    _TG_AUTH_SESSIONS[code] = {
+        "status": "pending",
+        "otp": otp,
+        "created_at": time.time(),
+        "telegram_id": None,
+        "full_name": "",
+        "username": "",
+    }
+    return {
+        "code": code,
+        "bot_username": uname,
+        "deep_link": f"https://t.me/{uname}?start=login_{code}",
+    }
+
+
+@app.post("/api/auth/telegram/webhook")
+async def telegram_auth_webhook(request: Request):
+    bot_tok = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not bot_tok:
+        return {"ok": True}
+    try:
+        update = await request.json()
+    except Exception:
+        return {"ok": True}
+
+    msg = update.get("message") or {}
+    text = str(msg.get("text") or "").strip()
+    chat = msg.get("chat") or {}
+    sender = msg.get("from") or {}
+    chat_id = chat.get("id")
+    tg_id = sender.get("id") or chat_id
+    first_n = str(sender.get("first_name") or "").strip()
+    last_n = str(sender.get("last_name") or "").strip()
+    uname = str(sender.get("username") or "").strip()
+    full_name = (f"{first_n} {last_n}").strip() or uname or f"أستاذ {tg_id}"
+
+    reply_text = ""
+    if text.startswith("/start"):
+        parts = text.split(maxsplit=1)
+        param = parts[1].strip() if len(parts) > 1 else ""
+        if param.startswith("login_"):
+            code = param[len("login_"):].strip()
+            sess = _TG_AUTH_SESSIONS.get(code)
+            if sess and time.time() - float(sess.get("created_at", 0)) <= 900:
+                sess["status"] = "verified"
+                sess["telegram_id"] = str(tg_id)
+                sess["full_name"] = full_name
+                sess["username"] = uname
+                otp = sess.get("otp", "")
+                reply_text = (
+                    f"✅ مرحباً أستاذ {full_name}!\n"
+                    f"تم تأكيد دخولك بنجاح في *منصة الفاتح التعليمية*.\n\n"
+                    f"🔑 رمز التحقق: `{otp}`\n"
+                    f"ارجع الآن إلى صفحة الموقع وسيتم فتح حسابك تلقائياً!"
+                )
+            else:
+                reply_text = "⚠️ انتهت صلاحية رابط الدخول — يرجى العودة للموقع والضغط على «الدخول عبر تليجرام» مجدداً."
+        else:
+            reply_text = (
+                "👋 مرحباً بك في بوت *منصة الفاتح التعليمية* (fathamohamed.com)!\n"
+                "للدخول السريع بدون إيميل، اضغط زر «الدخول عبر تليجرام» داخل الموقع."
+            )
+
+    if reply_text and chat_id:
+        try:
+            import httpx as _httpx
+            async with _httpx.AsyncClient(timeout=8.0) as client:
+                await client.post(
+                    f"https://api.telegram.org/bot{bot_tok}/sendMessage",
+                    json={"chat_id": chat_id, "text": reply_text, "parse_mode": "Markdown"},
+                )
+        except Exception:
+            pass
+    return {"ok": True}
+
+
+@app.get("/api/auth/telegram/poll")
+def telegram_auth_poll(code: str, otp: str = "", ref_code: str = ""):
+    _prune_tg_sessions()
+    sess = _TG_AUTH_SESSIONS.get((code or "").strip())
+    if not sess:
+        return {"status": "expired"}
+    if sess.get("status") != "verified":
+        return {"status": "pending"}
+    if otp and otp.strip() != str(sess.get("otp", "")):
+        raise HTTPException(status_code=400, detail="رمز التحقق غير مطابق")
+
+    tg_id = str(sess.get("telegram_id") or "")
+    full_name = str(sess.get("full_name") or f"أستاذ {tg_id}").strip()
+    email = f"tg_{tg_id}@telegram.fathamohamed.com"
+    is_new = False
+
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE lower(email) = ?", (email,)).fetchone()
+        if row:
+            if not row["is_active"]:
+                raise HTTPException(status_code=403, detail="تم إيقاف هذا الحساب. يرجى التواصل مع الإدارة.")
+            user = dict(
+                conn.execute(f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?", (row["id"],)).fetchone()
+            )
+        else:
+            is_new = True
+            try:
+                from database import IS_POSTGRES
+                if IS_POSTGRES:
+                    conn.execute(
+                        "SELECT setval(pg_get_serial_sequence('users', 'id'), COALESCE((SELECT MAX(id) FROM users), 1), true)"
+                    )
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            random_pw = hash_password(f"tg-oauth-{uuid.uuid4().hex}")
+            cur = conn.execute(
+                """
+                INSERT INTO users (full_name, email, password_hash, phone, school_name, wilaya, level, subject, role, is_active, plan, scan_quota)
+                VALUES (?, ?, ?, '', '', 'الجزائر', 'middle', '', 'teacher', 1, 'free', 20)
+                """,
+                (full_name, email, random_pw),
+            )
+            uid = cur.lastrowid
+            if not uid:
+                row_id = conn.execute("SELECT id FROM users WHERE lower(email) = ?", (email,)).fetchone()
+                uid = row_id["id"] if row_id else None
+            if not uid:
+                raise HTTPException(status_code=500, detail="تعذر إنشاء الحساب عبر تليجرام")
+            try:
+                _ensure_user_referral_code(conn, uid)
+                if ref_code:
+                    _apply_referral_bonus(conn, uid, ref_code)
+            except Exception:
+                pass
+            user = dict(
+                conn.execute(f"SELECT {USER_PUBLIC_COLS} FROM users WHERE id = ?", (uid,)).fetchone()
+            )
+
+    _TG_AUTH_SESSIONS.pop(code.strip(), None)
+    return {"status": "verified", "token": create_token(user["id"], user["email"]), "user": user, "is_new": is_new}
+
+
+@app.post("/api/auth/telegram/setup-webhook")
+async def telegram_setup_webhook():
+    bot_tok = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not bot_tok:
+        raise HTTPException(status_code=400, detail="TELEGRAM_BOT_TOKEN غير مضبوط")
+    webhook_url = os.getenv(
+        "TELEGRAM_WEBHOOK_URL",
+        "https://alfateh-backend.onrender.com/api/auth/telegram/webhook",
+    ).strip()
+    import httpx as _httpx
+    async with _httpx.AsyncClient(timeout=10.0) as client:
+        r = await client.post(
+            f"https://api.telegram.org/bot{bot_tok}/setWebhook",
+            json={"url": webhook_url, "allowed_updates": ["message"]},
+        )
+        return r.json()
+
+
 @app.post("/api/auth/admin-demo")
 def admin_demo_login():
     """Owner Admin login for the platform dashboard."""
